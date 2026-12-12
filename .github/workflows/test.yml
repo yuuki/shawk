@@ -34,7 +34,7 @@ jobs:
           go-version-file: go.mod
       - uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.15.0
+          version: v2.16.0
           install-only: true
       - name: Lint
         run: make lint GOLANGCI_LINT=golangci-lint

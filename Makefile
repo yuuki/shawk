@@ -12,11 +12,11 @@ MODULES := . collector test/packaging
 ALL_MODULES := $(MODULES) test/hookcost
 
 # Tool versions. CI pins the same versions (.github/workflows); bump together.
-GOLANGCI_LINT_VERSION ?= v2.15.0
-GOVULNCHECK_VERSION ?= v1.9.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
+GOVULNCHECK_VERSION ?= v1.11.0
 ACTIONLINT_VERSION ?= v1.7.12
-ZIZMOR_VERSION ?= 1.32.0
-GH_ACTIONS_LOCK_VERSION ?= v0.4.1
+ZIZMOR_VERSION ?= 1.33.1
+GH_ACTIONS_LOCK_VERSION ?= v0.5.1
 FUZZTIME ?= 30s
 # New inputs of the corpus are minimized for at most this long, so that a
 # short run spends its time fuzzing (the inputs of the connector are
@@ -142,7 +142,7 @@ vuln-collector: collector-sources ## known vulnerabilities that the collector of
 complexity: ## rank the most complex functions with cccc (https://github.com/moznion/cccc); settings in cccc.toml
 	cccc --table --top-cognitive 20 .
 
-OCB_VERSION ?= v0.165.0
+OCB_VERSION ?= v0.167.0
 
 .PHONY: collector-sources
 collector-sources: ## generate the sources of the collector with the shawk connector and VERSION in collector/_build (ocb), as the releases do
