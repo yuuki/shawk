@@ -1,5 +1,20 @@
 ## Unreleased
 
+### Changed
+
+* The agent, the collector and `shawk-migrate` build with Go 1.27.5, the
+  security release of 2026-12-08 (`encoding/json`, `encoding/json/v2`,
+  `mime`, `mime/multipart` and `net/http`). The VM of
+  `test/harness/slurm.sh` installs the same release.
+* The collector with the shawk connector builds with OpenTelemetry
+  Collector v0.167.0 (v1.73.0 for its stable modules); the OTLP receiver
+  is now a stable module, v1.73.0. Update Go module dependencies:
+  `google.golang.org/grpc` v1.86.0, `go.opentelemetry.io/proto/otlp`
+  v1.12.0, `github.com/jackc/pgx/v5` v5.13.0, `modernc.org/sqlite` v1.64.0
+  and `golang.org/x/sys` v0.51.0. The development tools pinned in the
+  `Makefile` move to golangci-lint v2.16.0, govulncheck v1.11.0, zizmor
+  1.33.1 and gh-actions-lock v0.5.1.
+
 ### Fixed
 
 * `shawk-migrate -h` printed the value of `$SHAWK_POSTGRES_DSN` as the
