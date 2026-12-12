@@ -161,6 +161,11 @@ func (s *loopStore) prune(ctx context.Context, retention time.Duration, batch in
 	return s.fakeStore.prune(ctx, retention, batch)
 }
 
+func (s *loopStore) pruneJobs(ctx context.Context, retention time.Duration, batch int) (int64, error) {
+	s.record(ctx, "pruneJobs")
+	return s.fakeStore.pruneJobs(ctx, retention, batch)
+}
+
 func (s *loopStore) portRuleKeys(ctx context.Context) ([]string, error) {
 	s.record(ctx, "portRuleKeys")
 	return s.fakeStore.portRuleKeys(ctx)

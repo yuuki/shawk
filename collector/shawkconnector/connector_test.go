@@ -531,6 +531,38 @@ func TestPruneSchedule(t *testing.T) {
 	}
 }
 
+// TestPruneJobsSchedule: the rows of Slurm jobs are pruned on their own
+// only when job_retention is shorter than retention, zero keeping rows
+// forever, once an hour like the others.
+func TestPruneJobsSchedule(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		retention, jobs   time.Duration
+		prunes, jobPrunes int
+	}{
+		{"unset", 400 * 24 * time.Hour, 0, 1, 0},
+		{"as retention", 400 * 24 * time.Hour, 400 * 24 * time.Hour, 1, 0},
+		{"shorter", 400 * 24 * time.Hour, 14 * 24 * time.Hour, 1, 1},
+		{"retention forever", 0, 14 * 24 * time.Hour, 0, 1},
+		{"both forever", 0, 0, 0, 0},
+	} {
+		c, st, _, now := testConnector(t, func(cfg *Config) {
+			cfg.Retention = tc.retention
+			cfg.JobRetention = tc.jobs
+		})
+		c.pruneIfDue(context.Background())
+		c.pruneIfDue(context.Background())
+		if st.prunes != tc.prunes || st.jobPrunes != tc.jobPrunes {
+			t.Errorf("%s: pruned %d and %d times for jobs, want %d and %d", tc.name, st.prunes, st.jobPrunes, tc.prunes, tc.jobPrunes)
+		}
+		*now = now.Add(time.Hour)
+		c.pruneIfDue(context.Background())
+		if st.prunes != 2*tc.prunes || st.jobPrunes != 2*tc.jobPrunes {
+			t.Errorf("%s: pruned %d and %d times for jobs after an hour", tc.name, st.prunes, st.jobPrunes)
+		}
+	}
+}
+
 // TestSharedAddresses checks that an address several hosts hold at once,
 // such as the gateway of a container bridge, is resolved on the host
 // itself only.

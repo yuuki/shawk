@@ -631,6 +631,117 @@ UNION ALL SELECT 'sessions', count(*)::text FROM shawk.agent_sessions`)
 	}
 }
 
+// TestPGPruneJobs: shawk.prune_jobs() deletes the rows of the processes of
+// Slurm jobs last seen before the cutoff, with the wire protocols of their
+// edges, then those processes that no row refers to; the old rows of other
+// processes, those that connect to a job included, the recent rows of
+// jobs and the dependencies between services stay (job_retention).
+func TestPGPruneJobs(t *testing.T) {
+	c, _, conn := pgConnector(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-30 * 24 * time.Hour)
+	h := newHostChanges(hostKey("m", "gpu-01"))
+	h.setHost("m", "gpu-01", "5.14", "test", now)
+	h.addAddr(addrOf("10.0.0.1"), span{old, now})
+	oldJob := procKey{"slurm/step", "raylet", "raylet", ""}
+	oldBatch := procKey{"slurm/batch", "python3", "python3", ""}
+	newJob := procKey{"slurm/step", "python3.12", "python3.12", ""}
+	stepd := procKey{"slurmstepd", "slurmstepd", "slurmstepd", ""}
+	sshd := procKey{"sshd.service", "sshd", "sshd", ""}
+	for _, p := range []struct {
+		pk procKey
+		at time.Time
+	}{{oldJob, old}, {oldBatch, old}, {newJob, now}, {stepd, old}, {sshd, old}} {
+		h.addProcess(p.pk, "/usr/bin/"+p.pk.comm, span{p.at, p.at})
+	}
+	tcp := func(pk procKey, role string, port uint16) edgeRowKey {
+		return edgeRowKey{role: role, proto: "tcp", local: addrOf("10.0.0.1"), peer: addrOf("10.0.0.2"), port: port, netns: 1, procKey: pk}
+	}
+	unix := func(pk procKey, path string) edgeRowKey {
+		return edgeRowKey{role: roleClient, proto: transportUnix, path: path, netns: 1, procKey: pk}
+	}
+	for _, e := range []struct {
+		k  edgeRowKey
+		at time.Time
+	}{
+		{tcp(oldJob, roleServer, 40001), old},
+		{tcp(oldJob, roleClient, 40002), old},
+		{unix(oldBatch, "/tmp/ray/session/raylet.sock"), old},
+		{tcp(newJob, roleServer, 40003), now},
+		{tcp(stepd, roleClient, 40001), old}, // slurmstepd to the old job
+		{tcp(sshd, roleServer, 22), old},
+		{unix(sshd, "/run/systemd/journal/stdout"), old},
+	} {
+		h.addEdge(e.k, span{e.at, e.at})
+	}
+	h.addWire(wireRowKey{tcp(oldJob, roleClient, 40002), "http1"}, span{old, old})
+	h.addWire(wireRowKey{tcp(sshd, roleServer, 22), "ssh"}, span{old, old})
+	for _, l := range []struct {
+		k  listenerRowKey
+		at time.Time
+	}{
+		{listenerRowKey{proto: "tcp", addr: addrOf("0.0.0.0"), port: 40001, netns: 1, procKey: oldJob}, old},
+		{listenerRowKey{proto: transportUnix, path: "/tmp/ray/session/plasma.sock", netns: 1, procKey: oldBatch}, old},
+		{listenerRowKey{proto: "tcp", addr: addrOf("0.0.0.0"), port: 40003, netns: 1, procKey: newJob}, now},
+		{listenerRowKey{proto: "tcp", addr: addrOf("0.0.0.0"), port: 22, netns: 1, procKey: sshd}, old},
+		{listenerRowKey{proto: transportUnix, path: "/run/sshd.sock", netns: 1, procKey: sshd}, old},
+	} {
+		h.addListener(l.k, span{l.at, l.at})
+	}
+	if err := c.store.write(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.store.refreshDependencies(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const tables = `
+SELECT 'edges', string_agg(p.comm || ':' || e.port, ',' ORDER BY p.comm, e.port) FROM shawk.edges e JOIN shawk.processes p ON p.id = e.process_id
+UNION ALL SELECT 'edge_protocols', string_agg(protocol, ',' ORDER BY protocol) FROM shawk.edge_protocols
+UNION ALL SELECT 'unix_edges', string_agg(p.comm, ',' ORDER BY p.comm) FROM shawk.unix_edges e JOIN shawk.processes p ON p.id = e.process_id
+UNION ALL SELECT 'listeners', string_agg(p.comm || ':' || l.port, ',' ORDER BY p.comm, l.port) FROM shawk.listeners l JOIN shawk.processes p ON p.id = l.process_id
+UNION ALL SELECT 'listener_owners', string_agg(p.comm || ':' || o.port, ',' ORDER BY p.comm, o.port) FROM shawk.listener_owners o JOIN shawk.processes p ON p.id = o.process_id
+UNION ALL SELECT 'unix_listeners', string_agg(p.comm, ',' ORDER BY p.comm) FROM shawk.unix_listeners u JOIN shawk.processes p ON p.id = u.process_id
+UNION ALL SELECT 'processes', string_agg(comm, ',' ORDER BY comm) FROM shawk.processes`
+	if got := queryStrings(t, conn, tables); !slices.Contains(got, "processes python3,python3.12,raylet,slurmstepd,sshd") {
+		t.Fatalf("before pruning: %q", got)
+	}
+	known := queryStrings(t, conn, `SELECT client_service, server_service, port FROM shawk.known_dependencies`)
+	if len(known) == 0 {
+		t.Fatal("no known dependencies to keep")
+	}
+	var total int64
+	for i := 0; ; i++ {
+		n, err := c.store.pruneJobs(ctx, 14*24*time.Hour, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		if i > 20 {
+			t.Fatal("prune_jobs does not end")
+		}
+		total += n
+	}
+	got := queryStrings(t, conn, tables)
+	want := []string{
+		"edge_protocols ssh",
+		"edges python3.12:40003,slurmstepd:40001,sshd:22",
+		"listener_owners python3.12:40003,sshd:22",
+		"listeners python3.12:40003,sshd:22",
+		"processes python3.12,slurmstepd,sshd",
+		"unix_edges sshd",
+		"unix_listeners sshd",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("after pruning %d rows of jobs: %q, want %q", total, got, want)
+	}
+	if got := queryStrings(t, conn, `SELECT client_service, server_service, port FROM shawk.known_dependencies`); !slices.Equal(got, known) {
+		t.Errorf("known_dependencies = %q, want %q", got, known)
+	}
+}
+
 // TestPGSharedAddresses checks that edges through an address several hosts
 // hold, the gateway of a container bridge, match within their host only.
 func TestPGSharedAddresses(t *testing.T) {

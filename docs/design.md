@@ -1028,7 +1028,20 @@ Rows last seen longer ago than `retention` (3 years) are deleted hourly by
 `shawk.prune()` in short batches, with sessions and partly observed
 periods, so `unobserved()` reports the time before the retention as not
 observed; node states and maintenance windows (§5.7) by
-`shawk.prune_node_states()`.
+`shawk.prune_node_states()`. A shorter `job_retention` (off by default)
+keeps the rows of the processes of Slurm jobs (units `slurm/...`) for less:
+`shawk.prune_jobs()`, called after `shawk.prune()` and taking the tables in
+its order, deletes their edges, Unix edges, listeners and owners of
+listeners last seen before it, then those processes that no row refers to.
+Jobs such as Ray, the bootstrap of NCCL or torch distributed listen on
+ports chosen anew at every run, and edges keep their port, so their rows
+grow with the runs rather than with the dependencies.
+`known_dependencies` keeps `retention`: it is per service, which tells no
+job from another process, and it tells a dependency that comes back from
+one that is new. So do the rows of other processes, those that connect to
+jobs (`slurmstepd`, `srun`) included. Sessions keep `retention` too, so
+`unobserved()` does not report the time before `job_retention`: no edges of
+jobs there does not mean that jobs had no connections.
 
 ### 5.2 Names of peers
 
@@ -1685,12 +1698,13 @@ compatible with `MemoryDenyWriteExecute=yes` of its systemd unit.
   releasing the lock on a newer or unreadable schema), and prunes each table
   hourly in bounded batches on its fixed window with incremental vacuuming
   regardless of `retention`.
-- **What stays PostgreSQL-only.** `job_users`, `node_states_file`,
-  `maintenance_file` and `postgres.migrate` are refused by configuration
-  validation when `sqlite.path` is set. Multi-connector scaling, multi-year
-  `first_seen`/`last_seen` dependency history, `dependency_changes` alerts,
-  `unobserved()`/`partly_observed()` coverage proofs, `edge_protocols` and
-  recursive N-hop maps require PostgreSQL.
+- **What stays PostgreSQL-only.** `job_users`, `job_retention`,
+  `node_states_file`, `maintenance_file` and `postgres.migrate` are refused
+  by configuration validation when `sqlite.path` is set: the fixed windows
+  bound the rows of jobs as those of other processes. Multi-connector
+  scaling, multi-year `first_seen`/`last_seen` dependency history,
+  `dependency_changes` alerts, `unobserved()`/`partly_observed()` coverage
+  proofs, `edge_protocols` and recursive N-hop maps require PostgreSQL.
 - **Packaging.** `packaging/collector/config-sqlite.yaml`, the drop-in
   `packaging/systemd/shawk-collector-sqlite.conf` (`StateDirectory=shawk-collector`),
   and Prometheus-only dashboards `packaging/grafana/dashboards-lite/`

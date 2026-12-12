@@ -1159,6 +1159,12 @@ WHERE last_seen > ?`, cutoff)
 	return out, rows.Err()
 }
 
+// pruneJobs deletes nothing: job_retention is refused with sqlite, whose
+// tables keep their own fixed windows.
+func (s *sqliteStore) pruneJobs(context.Context, time.Duration, int) (int64, error) {
+	return 0, nil
+}
+
 // prune deletes expired rows from the internal peer-resolution cache tables
 // using fixed windows (up to 31 days for stopped hosts, shorter per-host
 // windows for stale endpoints of active hosts) and reclaims pages

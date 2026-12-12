@@ -424,10 +424,13 @@ func (c *shawkConnector) storeName() string {
 }
 
 // pruneIfDue deletes the rows older than the retention, once an hour, in
-// batches so that no transaction holds locks for long. With SQLite, the
+// batches so that no transaction holds locks for long, then those of Slurm
+// jobs older than job_retention when it is shorter. With SQLite, the
 // internal peer-resolution cache always prunes on its fixed windows.
 func (c *shawkConnector) pruneIfDue(ctx context.Context) {
-	if (!c.cfg.useSQLite() && c.cfg.Retention == 0) || c.now().Sub(c.lastPrune) < time.Hour {
+	jobRetention := c.cfg.jobRetention()
+	all := c.cfg.useSQLite() || c.cfg.Retention != 0
+	if (!all && jobRetention == 0) || c.now().Sub(c.lastPrune) < time.Hour {
 		return
 	}
 	c.mu.Lock()
@@ -436,32 +439,55 @@ func (c *shawkConnector) pruneIfDue(ctx context.Context) {
 	if !ready {
 		return
 	}
+	if all {
+		total, err := pruneBatches(ctx, func(ctx context.Context) (int64, error) {
+			return c.store.prune(ctx, c.cfg.Retention, pruneBatch)
+		})
+		switch {
+		case err != nil && c.cfg.useSQLite():
+			c.log.Error("deleting expired rows from SQLite cache", zap.Error(err))
+			return
+		case err != nil:
+			c.log.Error("deleting rows older than the retention", zap.Error(err))
+			return
+		case total > 0 && c.cfg.useSQLite():
+			c.log.Info("deleted expired rows from SQLite cache", zap.Int64("rows", total))
+		case total > 0:
+			c.log.Info("deleted rows older than the retention", zap.Int64("rows", total), zap.Duration("retention", c.cfg.Retention))
+		}
+	}
+	if jobRetention > 0 {
+		total, err := pruneBatches(ctx, func(ctx context.Context) (int64, error) {
+			return c.store.pruneJobs(ctx, jobRetention, pruneBatch)
+		})
+		if err != nil {
+			c.log.Error("deleting rows of Slurm jobs older than the job retention", zap.Error(err))
+			return
+		}
+		if total > 0 {
+			c.log.Info("deleted rows of Slurm jobs older than the job retention", zap.Int64("rows", total), zap.Duration("job_retention", jobRetention))
+		}
+	}
+	c.lastPrune = c.now()
+}
+
+// pruneBatches calls prune, each call within a minute, until it deletes
+// nothing, at most 1000 times, and returns the rows deleted.
+func pruneBatches(ctx context.Context, prune func(context.Context) (int64, error)) (int64, error) {
 	var total int64
 	for range 1000 {
 		pctx, cancel := context.WithTimeout(ctx, time.Minute)
-		n, err := c.store.prune(pctx, c.cfg.Retention, pruneBatch)
+		n, err := prune(pctx)
 		cancel()
 		if err != nil {
-			if c.cfg.useSQLite() {
-				c.log.Error("deleting expired rows from SQLite cache", zap.Error(err))
-			} else {
-				c.log.Error("deleting rows older than the retention", zap.Error(err))
-			}
-			return
+			return total, err
 		}
 		total += n
 		if n == 0 {
 			break
 		}
 	}
-	c.lastPrune = c.now()
-	if total > 0 {
-		if c.cfg.useSQLite() {
-			c.log.Info("deleted expired rows from SQLite cache", zap.Int64("rows", total))
-		} else {
-			c.log.Info("deleted rows older than the retention", zap.Int64("rows", total), zap.Duration("retention", c.cfg.Retention))
-		}
-	}
+	return total, nil
 }
 
 // refreshInterval is how often the history of dependencies between

@@ -54,6 +54,36 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+// TestConfigValidateJobRetention: job_retention is zero (as retention), or
+// at least 24h and not longer than a retention that is not zero (zero
+// keeps rows forever).
+func TestConfigValidateJobRetention(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		retention, jobs time.Duration
+		ok              bool
+	}{
+		{400 * day, 0, true},
+		{400 * day, day, true},
+		{400 * day, 14 * day, true},
+		{400 * day, 400 * day, true},
+		{0, 14 * day, true},
+		{400 * day, -day, false},
+		{0, -day, false},
+		{400 * day, time.Hour, false},
+		{0, time.Hour, false},
+		{400 * day, 401 * day, false},
+	} {
+		cfg := createDefaultConfig()
+		cfg.Postgres.DSN = "postgres://x"
+		cfg.Retention = tc.retention
+		cfg.JobRetention = tc.jobs
+		if err := cfg.Validate(); (err == nil) != tc.ok {
+			t.Errorf("retention %s, job_retention %s: %v", tc.retention, tc.jobs, err)
+		}
+	}
+}
+
 // TestConfigValidateBounds: a prefix under two names in peer_cidrs and an
 // idle_ttl shorter than 2m are refused.
 func TestConfigValidateBounds(t *testing.T) {
@@ -109,6 +139,7 @@ func TestConfigValidateSQLite(t *testing.T) {
 		"job_users with sqlite":             func(c *Config) { c.JobUsers = true },
 		"node_states_file with sqlite":      func(c *Config) { c.NodeStatesFile = "/etc/shawk/node-states.json" },
 		"maintenance_file with sqlite":      func(c *Config) { c.MaintenanceFile = "/etc/shawk/maintenance.yaml" },
+		"job_retention with sqlite":         func(c *Config) { c.JobRetention = 14 * 24 * time.Hour },
 	} {
 		c := *ok
 		mod(&c)

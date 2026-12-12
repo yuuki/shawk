@@ -425,6 +425,8 @@ type fakeStore struct {
 	prunes   int
 	err      error
 	migrated int
+	// jobPrunes counts the calls of pruneJobs.
+	jobPrunes int
 	// behind is how many versions the schema is behind the connector.
 	behind  int
 	cidrs   []namedPrefix
@@ -563,6 +565,13 @@ func (s *fakeStore) prune(context.Context, time.Duration, int) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prunes++
+	return 0, nil
+}
+
+func (s *fakeStore) pruneJobs(context.Context, time.Duration, int) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.jobPrunes++
 	return 0, nil
 }
 

@@ -24,6 +24,10 @@ type store interface {
 	// retention ago, by the clock of the database, and returns how many it
 	// deleted.
 	prune(ctx context.Context, retention time.Duration, maxRows int) (int64, error)
+	// pruneJobs deletes up to maxRows rows per table of the processes of
+	// Slurm jobs last seen more than retention ago, then those processes
+	// that no row refers to, and returns how many it deleted.
+	pruneJobs(ctx context.Context, retention time.Duration, maxRows int) (int64, error)
 	// peers reads the endpoints of services, the client sides of
 	// connections, the addresses of agents, the translations learned in the
 	// last learnedTTL, and, unless formerWindow is zero, the latest hosts
@@ -1063,6 +1067,13 @@ func (s *pgStore) prune(ctx context.Context, retention time.Duration, maxRows in
 	err := s.pool.QueryRow(ctx, `
 SELECT shawk.prune(c, $2) + shawk.prune_node_states(c, $2)
 FROM (SELECT now() - make_interval(secs => $1) AS c) t`,
+		retention.Seconds(), maxRows).Scan(&n)
+	return n, err
+}
+
+func (s *pgStore) pruneJobs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
+	var n int64
+	err := s.pool.QueryRow(ctx, `SELECT shawk.prune_jobs(now() - make_interval(secs => $1), $2)`,
 		retention.Seconds(), maxRows).Scan(&n)
 	return n, err
 }

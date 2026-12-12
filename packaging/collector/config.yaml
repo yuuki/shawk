@@ -100,6 +100,12 @@ connectors:
     # section 5.5).
     host_identity: certificate
     retention: 26280h         # 3 years; 0 keeps rows forever
+    # Keeps the rows of the processes of Slurm jobs (units slurm/...) for
+    # less than retention: jobs that listen on a new port at every run grow
+    # them with the runs. The dependencies between services keep retention
+    # (docs/design.md, section 5.1). 0 (the default) is retention; else at
+    # least 24h and at most retention.
+    # job_retention: 336h     # 14 days
     # The users of the processes of Slurm jobs, from agents run with
     # -job-users (docs/design.md, section 6). For administrators only:
     # grants.sql keeps shawk_v1.job_edges from Grafana.
