@@ -1,6 +1,6 @@
 module github.com/yuuki/shawk/test/packaging
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/prometheus/common v0.73.1

@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Changed
+
+* The agent, the collector and `shawk-migrate` build with Go 1.27.5, the
+  security release of 2026-12-08 (`encoding/json`, `encoding/json/v2`,
+  `mime`, `mime/multipart` and `net/http`). The VM of
+  `test/harness/slurm.sh` installs the same release.
+
 ### Fixed
 
 * `shawk-migrate -h` printed the value of `$SHAWK_POSTGRES_DSN` as the
