@@ -1,9 +1,9 @@
 {
   "repository": "yuuki/shawk/complexity",
   "ref": "refs/heads/main",
-  "commit": "d7167a348c77206a01b49e4604b93e1a79a3bb9d",
+  "commit": "0ae69f1fefc47281f7b4fb75a82f89c5dc51e023",
   "base_ref": "refs/heads/main",
-  "timestamp": "2026-11-28T07:25:08.217425509Z",
+  "timestamp": "2026-12-12T09:15:03.814898066Z",
   "custom_metrics": [
     {
       "key": "code_complexity",
