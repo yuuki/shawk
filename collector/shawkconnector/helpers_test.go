@@ -422,17 +422,21 @@ type fakeStore struct {
 	writes   []*hostChanges
 	fail     bool
 	rows     peerRows
-	prunes   int
 	err      error
 	migrated int
-	// jobPrunes counts the calls of pruneJobs.
-	jobPrunes int
+	// prunes and jobPrunes are the retentions of the calls of prune and
+	// pruneJobs. onPrune, when not nil, is what both return, called outside
+	// the lock with whether it is of pruneJobs.
+	prunes, jobPrunes []time.Duration
+	onPrune           func(jobs bool) (int64, error)
 	// behind is how many versions the schema is behind the connector.
 	behind  int
 	cidrs   []namedPrefix
 	ports   *portRules
 	trans   []translation
 	refresh int
+	// syncErr and refreshErr fail syncConfig and refreshDependencies.
+	syncErr, refreshErr error
 	// ruleKeys replaces the rules of ports read back when not nil.
 	ruleKeys []string
 	// inv is the inventory written, invSyncs how many times it was
@@ -461,6 +465,9 @@ func (s *fakeStore) schemaVersion(context.Context) (int, error) {
 func (s *fakeStore) syncConfig(_ context.Context, cidrs []namedPrefix, ts []translation, ports *portRules) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.syncErr != nil {
+		return s.syncErr
+	}
 	s.cidrs, s.trans, s.ports = cidrs, ts, ports
 	return nil
 }
@@ -524,7 +531,7 @@ func (s *fakeStore) refreshDependencies(context.Context) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh++
-	return 0, nil
+	return 0, s.refreshErr
 }
 
 func (s *fakeStore) migrate(context.Context) ([]string, error) {
@@ -561,18 +568,23 @@ func (s *fakeStore) peers(context.Context, time.Duration, time.Duration) (peerRo
 	return s.rows, nil
 }
 
-func (s *fakeStore) prune(context.Context, time.Duration, int) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.prunes++
-	return 0, nil
+func (s *fakeStore) prune(_ context.Context, retention time.Duration, _ int) (int64, error) {
+	return s.pruned(&s.prunes, retention, false)
 }
 
-func (s *fakeStore) pruneJobs(context.Context, time.Duration, int) (int64, error) {
+func (s *fakeStore) pruneJobs(_ context.Context, retention time.Duration, _ int) (int64, error) {
+	return s.pruned(&s.jobPrunes, retention, true)
+}
+
+func (s *fakeStore) pruned(calls *[]time.Duration, retention time.Duration, jobs bool) (int64, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.jobPrunes++
-	return 0, nil
+	*calls = append(*calls, retention)
+	onPrune := s.onPrune
+	s.mu.Unlock()
+	if onPrune == nil {
+		return 0, nil
+	}
+	return onPrune(jobs)
 }
 
 func (s *fakeStore) close() {}

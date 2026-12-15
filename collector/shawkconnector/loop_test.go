@@ -261,15 +261,18 @@ func loopAgent(at time.Time) tAgent {
 const loopInterval = 20 * time.Millisecond
 
 // TestLoopInterval: every write interval, the loop writes the pending
-// changes, then reads the names of peers, then prunes and refreshes the
-// history of dependencies when they are due. The write and the read have
+// changes, then reads the names of peers, then refreshes the history of
+// dependencies and prunes when they are due. The write and the read have
 // deadlines of their own, of a write interval each. What was seen before
 // the write is written, however long it takes.
 func TestLoopInterval(t *testing.T) {
 	st := newLoopStore()
-	c, sink, clock := loopConnector(t, st, loopInterval, func(cfg *Config) { cfg.Retention = 24 * time.Hour })
+	c, sink, clock := loopConnector(t, st, loopInterval, func(cfg *Config) {
+		cfg.Retention = 48 * time.Hour
+		cfg.JobRetention = 24 * time.Hour
+	})
 	st.wait(t)
-	st.step(t) // prunes and refreshes at t0
+	st.step(t) // refreshes and prunes at t0
 	st.take()
 
 	at := t0.Add(2 * time.Hour)
@@ -286,10 +289,10 @@ func TestLoopInterval(t *testing.T) {
 	for _, call := range calls {
 		names = append(names, call.name)
 	}
-	if want := []string{"prune", "portRuleKeys", "refreshDependencies", "write", "peers"}; !slices.Equal(names, want) {
+	if want := []string{"portRuleKeys", "refreshDependencies", "prune", "pruneJobs", "write", "peers"}; !slices.Equal(names, want) {
 		t.Fatalf("calls = %v, want %v", names, want)
 	}
-	write, peers := calls[3], calls[4]
+	write, peers := calls[4], calls[5]
 	if write.deadline.IsZero() || write.left > loopInterval || !peers.deadline.After(write.deadline) ||
 		peers.left > loopInterval {
 		t.Errorf("deadlines: write %+v, peers %+v; want their own, within %v", write, peers, loopInterval)
@@ -481,7 +484,7 @@ func TestLoopShutdown(t *testing.T) {
 
 // TestLoopExpiresLast: the loop forgets what expired at the end of a write
 // interval, as of then: after it wrote what is pending and read the names
-// of peers, whatever expired before, and after it pruned and refreshed,
+// of peers, whatever expired before, and after it refreshed and pruned,
 // however long they take.
 func TestLoopExpiresLast(t *testing.T) {
 	st := newLoopStore()
@@ -506,7 +509,7 @@ func TestLoopExpiresLast(t *testing.T) {
 	}
 
 	// app-02 is seen now, and expires a nanosecond after the two minutes
-	// that pruning and refreshing take.
+	// that refreshing and pruning take.
 	at := clock.now()
 	ta := loopAgent(at)
 	ta.host = "app-02"

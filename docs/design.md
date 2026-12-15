@@ -967,9 +967,9 @@ The wire protocols of TCP edges (§3.9) are upserted the same way into
 `edge_protocols`, after their edges in the same transaction: an edge whose
 protocol changed is written with it, so that the row of the protocol finds
 the row of its edge. `shawk.prune()` deletes them after the edges, in
-the same order, so that a write and a prune cannot deadlock. The rows of
-an edge it deletes go with the edge: up to 15 rows, which its batch size
-does not count.
+the same order, so that a write and a prune do not deadlock over the two.
+The rows of an edge it deletes go with the edge: up to 15 rows, which its
+batch size does not count.
 
 Edges and listeners of Unix sockets (§3.8) are written the same way to
 tables of their own, `unix_edges` and `unix_listeners`, since they have a
@@ -1028,20 +1028,49 @@ Rows last seen longer ago than `retention` (3 years) are deleted hourly by
 `shawk.prune()` in short batches, with sessions and partly observed
 periods, so `unobserved()` reports the time before the retention as not
 observed; node states and maintenance windows (§5.7) by
-`shawk.prune_node_states()`. A shorter `job_retention` (off by default)
-keeps the rows of the processes of Slurm jobs (units `slurm/...`) for less:
-`shawk.prune_jobs()`, called after `shawk.prune()` and taking the tables in
-its order, deletes their edges, Unix edges, listeners and owners of
-listeners last seen before it, then those processes that no row refers to.
-Jobs such as Ray, the bootstrap of NCCL or torch distributed listen on
-ports chosen anew at every run, and edges keep their port, so their rows
-grow with the runs rather than with the dependencies.
+`shawk.prune_node_states()`. A prune ends at a batch that is not full, so
+that rows that expire meanwhile wait an hour. It stops between batches
+after a `write_interval` and goes on after the next write, so that a
+backlog does not hold up the heartbeats. A write takes processes before
+edges and a prune after them, so one that brings back a process being
+deleted can deadlock with it: PostgreSQL aborts one of the two, and the
+connector tries it again at the next interval.
+
+A shorter `job_retention` (off by default) keeps the rows of the processes
+of Slurm jobs (units `slurm/...`) for less: `shawk.prune_jobs()`, called
+after `shawk.prune()` and taking the tables in its order, so that two
+prunes do not deadlock, deletes their edges, Unix edges, listeners and
+owners of listeners last seen before it, then those processes that no row
+refers to. Jobs such as Ray, the bootstrap of NCCL or torch distributed
+listen on ports chosen anew at every run, and edges keep their port, so
+their rows grow with the runs rather than with the dependencies.
 `known_dependencies` keeps `retention`: it is per service, which tells no
 job from another process, and it tells a dependency that comes back from
 one that is new. So do the rows of other processes, those that connect to
 jobs (`slurmstepd`, `srun`) included. Sessions keep `retention` too, so
 `unobserved()` does not report the time before `job_retention`: no edges of
 jobs there does not mean that jobs had no connections.
+
+Beyond `job_retention`, the other side of a connection with a job has a
+peer without a service, which `peer_class` names (`~unresolved` unless
+`peer_cidrs` has its address). `slurm-job` in `port_agnostic_services` does
+not cover it, so a server that was a job shows once per port outside
+`dynamic_ports`. `known_dependencies` has the dependency under the service
+of the job, so `dependency_changes_between()` over a longer period can list
+it as appeared. With `job_retention` under 30 days, `kernel_chosen_ports` goes
+back only that far for jobs, and so do their names in `service_endpoints`
+for a host whose agent stopped (for any host under 7 days).
+
+The refresh of `known_dependencies` comes before the prune, and the rows of
+jobs are not pruned until the connector refreshed it once under its rules
+of ports (§5.3): a change of the rules rebuilds it from the edges kept
+(§6.1). Set the rules before or together with `job_retention`:
+`slurm-job` or a range added later cannot aggregate the dependencies of
+jobs whose edges are gone, and they are new under it once. A refresh has a
+minute, the rebuild too. If the database is too large for that, the
+connector logs at every interval that updating the history of dependencies
+failed, and keeps the rows of jobs: stop the connectors, run
+`SELECT shawk.refresh_known_dependencies()` by hand, and start them again.
 
 ### 5.2 Names of peers
 
@@ -1783,7 +1812,9 @@ known on a service of `port_agnostic_services` are also added on port 0
 (`shawk.aggregate_known_dependencies()`), for those whose edges are gone.
 Ranges of `dynamic_ports` hold for addresses, which `known_dependencies`
 lacks, so they are left to the rebuild: a dependency known only outside a
-range would hide one new in it. The session columns are described in
+range would hide one new in it. So is `slurm-job`, which names no service.
+A dependency of jobs whose edges `job_retention` deleted is thus new once
+under either added later (§5.1). The session columns are described in
 §5.1. `service_name` has the form of the `job` label (`namespace/name`), so
 names in PostgreSQL and Prometheus match.
 

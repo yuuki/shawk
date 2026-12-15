@@ -5,7 +5,10 @@
 -- listeners whose latest owner is such a process, owners of listeners and
 -- of Unix listeners; then those processes last seen before the cutoff that
 -- no row refers to any more. The tables are taken in the order of
--- shawk.prune(), so that a write and a prune do not deadlock.
+-- shawk.prune(), so that two prunes do not deadlock. A write takes
+-- processes before edges, so one that brings back a process being deleted
+-- can deadlock with a prune: PostgreSQL aborts one of the two, and the
+-- connector tries it again.
 -- known_dependencies is left to shawk.prune(): it is per service, which
 -- tells no job from another process, and it is what tells a dependency
 -- that comes back from one that is new.
