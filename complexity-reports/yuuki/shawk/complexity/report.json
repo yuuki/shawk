@@ -1,9 +1,9 @@
 {
   "repository": "yuuki/shawk/complexity",
   "ref": "refs/heads/main",
-  "commit": "96505c221851a27d1baf27bd30996ac197b5aeb9",
+  "commit": "26f52c17db43f5185d7cc5fde1218fed23e4d2f3",
   "base_ref": "refs/heads/main",
-  "timestamp": "2026-12-16T08:36:01.327764704Z",
+  "timestamp": "2026-12-16T09:00:43.632655546Z",
   "custom_metrics": [
     {
       "key": "code_complexity",
@@ -12,17 +12,17 @@
         {
           "key": "function_count",
           "name": "Function count",
-          "value": 806
+          "value": 832
         },
         {
           "key": "cognitive_sum",
           "name": "Cognitive: total",
-          "value": 3647
+          "value": 3577
         },
         {
           "key": "cognitive_max",
           "name": "Cognitive: max",
-          "value": 91
+          "value": 37
         },
         {
           "key": "cognitive_median",
@@ -37,12 +37,12 @@
         {
           "key": "cyclomatic_sum",
           "name": "Cyclomatic: total",
-          "value": 3733
+          "value": 3741
         },
         {
           "key": "cyclomatic_max",
           "name": "Cyclomatic: max",
-          "value": 53
+          "value": 32
         },
         {
           "key": "cyclomatic_median",
