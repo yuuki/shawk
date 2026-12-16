@@ -219,6 +219,16 @@ func createDefaultConfig() *Config {
 
 // Validate checks the configuration.
 func (c *Config) Validate() error {
+	errs := c.validateStore()
+	errs = append(errs, c.validateTimes()...)
+	errs = append(errs, c.validateLimits()...)
+	errs = append(errs, c.validateNames()...)
+	return errors.Join(errs...)
+}
+
+// validateStore checks the choice of the store, and the keys that only
+// PostgreSQL supports.
+func (c *Config) validateStore() []error {
 	var errs []error
 	hasPG := c.Postgres.DSN != "" || c.Postgres.DSNFile != ""
 	hasSQLite := c.useSQLite()
@@ -253,6 +263,12 @@ func (c *Config) Validate() error {
 			errs = append(errs, errors.New("job_retention is not supported with sqlite"))
 		}
 	}
+	return errs
+}
+
+// validateTimes checks the intervals and the retentions.
+func (c *Config) validateTimes() []error {
+	var errs []error
 	if c.WriteInterval <= 0 || c.WriteInterval > maxWriteInterval {
 		// Connectors learn the agents of the hosts they do not receive from
 		// PostgreSQL, which must be fresh within the alive window.
@@ -264,7 +280,7 @@ func (c *Config) Validate() error {
 	}
 	if c.Retention < 0 {
 		errs = append(errs, errors.New("retention must not be negative"))
-	} else if !hasSQLite && c.Retention != 0 && c.Retention < 24*time.Hour {
+	} else if !c.useSQLite() && c.Retention != 0 && c.Retention < 24*time.Hour {
 		errs = append(errs, errors.New("retention must be zero (keep forever) or at least 24h"))
 	}
 	switch {
@@ -275,6 +291,12 @@ func (c *Config) Validate() error {
 	case c.JobRetention != 0 && c.Retention > 0 && c.JobRetention > c.Retention:
 		errs = append(errs, errors.New("job_retention must not be longer than retention"))
 	}
+	return errs
+}
+
+// validateLimits checks the bounds of what the connector holds and writes.
+func (c *Config) validateLimits() []error {
+	var errs []error
 	if c.MaxPeers < 1 {
 		errs = append(errs, errors.New("max_peers must be at least 1"))
 	}
@@ -298,6 +320,12 @@ func (c *Config) Validate() error {
 	if c.MaxPendingRows < 1 {
 		errs = append(errs, errors.New("max_pending_rows must be at least 1"))
 	}
+	return errs
+}
+
+// validateNames checks the keys that name peers, services and hosts.
+func (c *Config) validateNames() []error {
+	var errs []error
 	if _, err := parsePeerCIDRs(c.PeerCIDRs); err != nil {
 		errs = append(errs, err)
 	}
@@ -319,7 +347,7 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("host_identity must be %s or %s", hostIdentityNone, hostIdentityCertificate))
 	}
-	return errors.Join(errs...)
+	return errs
 }
 
 // parsePeerCIDRs parses peer_cidrs, narrowest prefixes first.
