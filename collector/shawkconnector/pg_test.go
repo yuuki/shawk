@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -252,6 +253,14 @@ func pgConnector(t *testing.T) (*shawkConnector, *consumertest.MetricsSink, *pgx
 func pgConnectorWith(t *testing.T, mod func(*Config)) (*shawkConnector, *consumertest.MetricsSink, *pgx.Conn) {
 	t.Helper()
 	dsn, conn := testDB(t)
+	c, sink := pgConnectorOn(t, dsn, mod)
+	return c, sink, conn
+}
+
+// pgConnectorOn returns a started connector as pgConnectorWith, writing to
+// the database of dsn.
+func pgConnectorOn(t *testing.T, dsn string, mod func(*Config)) (*shawkConnector, *consumertest.MetricsSink) {
+	t.Helper()
 	cfg := createDefaultConfig()
 	cfg.Postgres.DSN = dsn
 	cfg.Postgres.Migrate = true
@@ -272,7 +281,7 @@ func pgConnectorWith(t *testing.T, mod func(*Config)) (*shawkConnector, *consume
 	if !c.ready {
 		t.Fatal("not migrated")
 	}
-	return c, sink, conn
+	return c, sink
 }
 
 func queryStrings(t *testing.T, conn *pgx.Conn, sql string, args ...any) []string {
@@ -631,6 +640,179 @@ UNION ALL SELECT 'sessions', count(*)::text FROM shawk.agent_sessions`)
 	}
 }
 
+// TestPGPruneJobs: shawk.prune_jobs() deletes the rows of the processes of
+// Slurm jobs last seen before the cutoff, with the wire protocols of their
+// edges, then those processes that no row refers to; the old rows of other
+// processes, those that connect to a job included, the recent rows of
+// jobs, their recent processes without rows and the dependencies between
+// services stay (job_retention).
+func TestPGPruneJobs(t *testing.T) {
+	c, _, conn := pgConnector(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-30 * 24 * time.Hour)
+	h := newHostChanges(hostKey("m", "gpu-01"))
+	h.setHost("m", "gpu-01", "5.14", "test", now)
+	h.addAddr(addrOf("10.0.0.1"), span{old, now})
+	oldJob := procKey{"slurm/step", "raylet", "raylet", ""}
+	oldBatch := procKey{"slurm/batch", "python3", "python3", ""}
+	newJob := procKey{"slurm/step", "python3.12", "python3.12", ""}
+	idleJob := procKey{"slurm/step", "sleep", "sleep", ""} // without rows
+	ownerJob := procKey{"slurm/step", "torchrun", "torchrun", ""}
+	stepd := procKey{"slurmstepd", "slurmstepd", "slurmstepd", ""}
+	sshd := procKey{"sshd.service", "sshd", "sshd", ""}
+	for _, p := range []struct {
+		pk procKey
+		at time.Time
+	}{{oldJob, old}, {oldBatch, old}, {newJob, now}, {idleJob, now}, {ownerJob, old}, {stepd, old}, {sshd, old}} {
+		h.addProcess(p.pk, "/usr/bin/"+p.pk.comm, span{p.at, p.at})
+	}
+	tcp := func(pk procKey, role string, port uint16) edgeRowKey {
+		return edgeRowKey{role: role, proto: "tcp", local: addrOf("10.0.0.1"), peer: addrOf("10.0.0.2"), port: port, netns: 1, procKey: pk}
+	}
+	unix := func(pk procKey, path string) edgeRowKey {
+		return edgeRowKey{role: roleClient, proto: transportUnix, path: path, netns: 1, procKey: pk}
+	}
+	for _, e := range []struct {
+		k  edgeRowKey
+		at time.Time
+	}{
+		{tcp(oldJob, roleServer, 40001), old},
+		{tcp(oldJob, roleClient, 40002), old},
+		{unix(oldBatch, "/tmp/ray/session/raylet.sock"), old},
+		{tcp(newJob, roleServer, 40003), now},
+		{tcp(stepd, roleClient, 40001), old}, // slurmstepd to the old job
+		{tcp(sshd, roleServer, 22), old},
+		{unix(sshd, "/run/systemd/journal/stdout"), old},
+	} {
+		h.addEdge(e.k, span{e.at, e.at})
+	}
+	h.addWire(wireRowKey{tcp(oldJob, roleClient, 40002), "http1"}, span{old, old})
+	h.addWire(wireRowKey{tcp(sshd, roleServer, 22), "ssh"}, span{old, old})
+	for _, l := range []struct {
+		k  listenerRowKey
+		at time.Time
+	}{
+		{listenerRowKey{proto: "tcp", addr: addrOf("0.0.0.0"), port: 40001, netns: 1, procKey: oldJob}, old},
+		{listenerRowKey{proto: transportUnix, path: "/tmp/ray/session/plasma.sock", netns: 1, procKey: oldBatch}, old},
+		{listenerRowKey{proto: "tcp", addr: addrOf("0.0.0.0"), port: 40003, netns: 1, procKey: newJob}, now},
+		{listenerRowKey{proto: "tcp", addr: addrOf("0.0.0.0"), port: 22, netns: 1, procKey: sshd}, old},
+		{listenerRowKey{proto: transportUnix, path: "/run/sshd.sock", netns: 1, procKey: sshd}, old},
+	} {
+		h.addListener(l.k, span{l.at, l.at})
+	}
+	if err := c.store.write(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	// A listener that changed hands refers to its former owner in
+	// listener_owners only.
+	execAll(t, conn, `
+INSERT INTO shawk.listener_owners (host_id, process_id, proto, addr, port, netns, first_seen, last_seen)
+SELECT host_id, id, 'tcp', '0.0.0.0', 40003, 1, first_seen, now() FROM shawk.processes WHERE comm = 'torchrun'`)
+	if _, err := c.store.refreshDependencies(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const tables = `
+SELECT 'edges', string_agg(p.comm || ':' || e.port, ',' ORDER BY p.comm, e.port) FROM shawk.edges e JOIN shawk.processes p ON p.id = e.process_id
+UNION ALL SELECT 'edge_protocols', string_agg(protocol, ',' ORDER BY protocol) FROM shawk.edge_protocols
+UNION ALL SELECT 'unix_edges', string_agg(p.comm, ',' ORDER BY p.comm) FROM shawk.unix_edges e JOIN shawk.processes p ON p.id = e.process_id
+UNION ALL SELECT 'listeners', string_agg(p.comm || ':' || l.port, ',' ORDER BY p.comm, l.port) FROM shawk.listeners l JOIN shawk.processes p ON p.id = l.process_id
+UNION ALL SELECT 'listener_owners', string_agg(p.comm || ':' || o.port, ',' ORDER BY p.comm, o.port) FROM shawk.listener_owners o JOIN shawk.processes p ON p.id = o.process_id
+UNION ALL SELECT 'unix_listeners', string_agg(p.comm, ',' ORDER BY p.comm) FROM shawk.unix_listeners u JOIN shawk.processes p ON p.id = u.process_id
+UNION ALL SELECT 'processes', string_agg(comm, ',' ORDER BY comm) FROM shawk.processes`
+	if got := queryStrings(t, conn, tables); !slices.Contains(got, "processes python3,python3.12,raylet,sleep,slurmstepd,sshd,torchrun") {
+		t.Fatalf("before pruning: %q", got)
+	}
+	known := queryStrings(t, conn, `SELECT client_service, server_service, port FROM shawk.known_dependencies`)
+	if len(known) == 0 {
+		t.Fatal("no known dependencies to keep")
+	}
+	var total int64
+	for i := 0; ; i++ {
+		n, err := c.store.pruneJobs(ctx, 14*24*time.Hour, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		if i > 20 {
+			t.Fatal("prune_jobs does not end")
+		}
+		total += n
+	}
+	got := queryStrings(t, conn, tables)
+	want := []string{
+		"edge_protocols ssh",
+		"edges python3.12:40003,slurmstepd:40001,sshd:22",
+		"listener_owners python3.12:40003,sshd:22,torchrun:40003",
+		"listeners python3.12:40003,sshd:22",
+		"processes python3.12,sleep,slurmstepd,sshd,torchrun",
+		"unix_edges sshd",
+		"unix_listeners sshd",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("after pruning %d rows of jobs: %q, want %q", total, got, want)
+	}
+	if got := queryStrings(t, conn, `SELECT client_service, server_service, port FROM shawk.known_dependencies`); !slices.Equal(got, known) {
+		t.Errorf("known_dependencies = %q, want %q", got, known)
+	}
+}
+
+// TestPGJobRetentionWithPortRule: a dependency between jobs, known from a
+// run before job_retention, is not new when job_retention and slurm-job in
+// port_agnostic_services are set in one change of the configuration: the
+// connector rebuilds the history of dependencies under the rule before it
+// deletes the edges of the run.
+func TestPGJobRetentionWithPortRule(t *testing.T) {
+	dsn, conn := testDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := func(c *shawkConnector, port uint16, at time.Time) {
+		t.Helper()
+		client, server := addrOf("10.0.0.1"), addrOf("10.0.0.2")
+		for _, p := range []struct {
+			host, role, comm string
+			local, peer      netip.Addr
+		}{{"gpu-01", roleClient, "python3", client, server}, {"gpu-02", roleServer, "raylet", server, client}} {
+			h := newHostChanges(hostKey("m-"+p.host, p.host))
+			h.setHost("m-"+p.host, p.host, "5.14", "test", now)
+			h.addAddr(p.local, span{at, now})
+			h.addSession(at.Add(-time.Hour), sessionRow{lastHeartbeat: now, netnsScope: "all"})
+			pk := procKey{"slurm/step", p.comm, p.comm, ""}
+			h.addProcess(pk, "/usr/bin/"+p.comm, span{at, at})
+			h.addEdge(edgeRowKey{role: p.role, proto: "tcp", local: p.local, peer: p.peer, port: port, netns: 1, procKey: pk}, span{at, at})
+			if err := c.store.write(ctx, h); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before, _ := pgConnectorOn(t, dsn, nil)
+	run(before, 40001, now.Add(-20*24*time.Hour))
+	before.tick(ctx)
+	const known = `SELECT client_service, server_service, port FROM shawk.known_dependencies`
+	if got := queryStrings(t, conn, known); !slices.Equal(got, []string{"python3 raylet 40001"}) {
+		t.Fatalf("known before the change = %q", got)
+	}
+
+	after, _ := pgConnectorOn(t, dsn, func(cfg *Config) {
+		cfg.JobRetention = 14 * 24 * time.Hour
+		cfg.PortAgnosticServices = []string{slurmJobService}
+	})
+	after.tick(ctx)
+	if got := queryStrings(t, conn, `SELECT count(*) FROM shawk.edges`); !slices.Equal(got, []string{"0"}) {
+		t.Errorf("edges after the change = %q; the run was not pruned", got)
+	}
+	if got := queryStrings(t, conn, known); !slices.Equal(got, []string{"python3 raylet 0", "python3 raylet 40001"}) {
+		t.Errorf("known after the change = %q", got)
+	}
+	run(after, 45555, now.Add(-10*time.Minute))
+	if got := queryStrings(t, conn, `SELECT client_service, server_service, port
+		FROM shawk_v1.dependency_changes_between(now() - interval '20 minutes', now()) WHERE change = 'appeared'`); len(got) != 0 {
+		t.Errorf("appeared at the next run: %q", got)
+	}
+}
+
 // TestPGSharedAddresses checks that edges through an address several hosts
 // hold, the gateway of a container bridge, match within their host only.
 func TestPGSharedAddresses(t *testing.T) {
@@ -876,14 +1058,20 @@ func TestPGAddressPeriods(t *testing.T) {
 }
 
 // TestPGPruneKeepsRefreshedRows: a row refreshed by a concurrent write while
-// prune waits for its lock is kept.
+// prune or prune_jobs waits for its lock is kept.
 func TestPGPruneKeepsRefreshedRows(t *testing.T) {
+	for _, fn := range []string{"prune", "prune_jobs"} {
+		t.Run(fn, func(t *testing.T) { testPruneKeepsRefreshedRows(t, fn) })
+	}
+}
+
+func testPruneKeepsRefreshedRows(t *testing.T, fn string) {
 	dsn, conn := migratedDB(t)
 	ctx := context.Background()
 	execAll(t, conn,
 		`INSERT INTO shawk.hosts VALUES ('h','m','h','k','v',now()-interval '400 days',now())`,
 		`INSERT INTO shawk.processes (host_id, unit, comm, exe, service_name, first_seen, last_seen)
-		 VALUES ('h','a.service','a','','a',now()-interval '400 days',now())`,
+		 VALUES ('h','slurm/step','a','','a',now()-interval '400 days',now())`,
 		`INSERT INTO shawk.edges (host_id, process_id, role, proto, local_addr, remote_addr, port, netns, first_seen, last_seen)
 		 VALUES ('h',(SELECT id FROM shawk.processes),'client','tcp','10.0.0.1','10.0.0.2',80,1,
 		         now()-interval '400 days',now()-interval '400 days')`)
@@ -902,7 +1090,7 @@ func TestPGPruneKeepsRefreshedRows(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		var n int64
-		done <- conn.QueryRow(ctx, `SELECT shawk.prune(now() - interval '365 days')`).Scan(&n)
+		done <- conn.QueryRow(ctx, `SELECT shawk.`+fn+`(now() - interval '365 days')`).Scan(&n)
 	}()
 	time.Sleep(300 * time.Millisecond) // prune waits for the row lock
 	if err := tx.Commit(ctx); err != nil {

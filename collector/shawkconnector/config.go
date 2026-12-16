@@ -69,6 +69,17 @@ type Config struct {
 	// every hour. With sqlite, each internal cache table keeps its own
 	// fixed window (up to 30 days).
 	Retention time.Duration `mapstructure:"retention"`
+	// JobRetention, if shorter than Retention, is how long the rows of the
+	// processes of Slurm jobs (units slurm/...) are kept in PostgreSQL
+	// after they were last seen: their edges, Unix edges and listeners,
+	// then the processes no row refers to. Jobs listen on a port chosen
+	// anew at every run, so their rows grow with the runs rather than with
+	// the dependencies. The dependencies between services
+	// (known_dependencies) and the rows of other processes, those that
+	// connect to jobs included, keep Retention. Zero (the default) is
+	// Retention. Not supported with sqlite, whose tables keep their own
+	// fixed windows.
+	JobRetention time.Duration `mapstructure:"job_retention"`
 	// Translations are relays without an agent that rewrite the addresses of
 	// connections (load balancers, virtual addresses, TCP proxies), by name.
 	// The client edges to their virtual addresses are matched with the
@@ -153,6 +164,16 @@ type SQLiteConfig struct {
 
 func (c *Config) useSQLite() bool { return c.SQLite.Path != "" }
 
+// jobRetention returns the retention of the rows of Slurm jobs when it is
+// shorter than retention (zero keeps rows forever), and zero when they are
+// pruned with the others.
+func (c *Config) jobRetention() time.Duration {
+	if c.useSQLite() || c.JobRetention <= 0 || (c.Retention > 0 && c.JobRetention >= c.Retention) {
+		return 0
+	}
+	return c.JobRetention
+}
+
 func validateSQLitePath(path string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("sqlite.path must not be blank")
@@ -228,6 +249,9 @@ func (c *Config) Validate() error {
 		if c.MaintenanceFile != "" {
 			errs = append(errs, errors.New("maintenance_file is not supported with sqlite"))
 		}
+		if c.JobRetention != 0 {
+			errs = append(errs, errors.New("job_retention is not supported with sqlite"))
+		}
 	}
 	if c.WriteInterval <= 0 || c.WriteInterval > maxWriteInterval {
 		// Connectors learn the agents of the hosts they do not receive from
@@ -242,6 +266,14 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("retention must not be negative"))
 	} else if !hasSQLite && c.Retention != 0 && c.Retention < 24*time.Hour {
 		errs = append(errs, errors.New("retention must be zero (keep forever) or at least 24h"))
+	}
+	switch {
+	case c.JobRetention < 0:
+		errs = append(errs, errors.New("job_retention must not be negative"))
+	case c.JobRetention != 0 && c.JobRetention < 24*time.Hour:
+		errs = append(errs, errors.New("job_retention must be zero (as retention) or at least 24h"))
+	case c.JobRetention != 0 && c.Retention > 0 && c.JobRetention > c.Retention:
+		errs = append(errs, errors.New("job_retention must not be longer than retention"))
 	}
 	if c.MaxPeers < 1 {
 		errs = append(errs, errors.New("max_peers must be at least 1"))

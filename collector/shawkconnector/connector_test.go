@@ -515,20 +515,201 @@ func TestPruneSchedule(t *testing.T) {
 	c, st, _, now := testConnector(t, nil)
 	c.pruneIfDue(context.Background())
 	c.pruneIfDue(context.Background())
-	if st.prunes != 1 {
-		t.Errorf("pruned %d times at once", st.prunes)
+	if len(st.prunes) != 1 {
+		t.Errorf("pruned %d times at once", len(st.prunes))
 	}
 	*now = now.Add(time.Hour)
 	c.pruneIfDue(context.Background())
-	if st.prunes != 2 {
-		t.Errorf("pruned %d times after an hour", st.prunes)
+	if len(st.prunes) != 2 {
+		t.Errorf("pruned %d times after an hour", len(st.prunes))
 	}
 
 	c, st, _, _ = testConnector(t, func(cfg *Config) { cfg.Retention = 0 })
 	c.pruneIfDue(context.Background())
-	if st.prunes != 0 {
+	if len(st.prunes) != 0 {
 		t.Error("pruned with retention 0")
 	}
+}
+
+// TestPruneJobsSchedule: the rows of Slurm jobs are pruned on their own
+// only when job_retention is shorter than retention, zero keeping rows
+// forever, once an hour like the others, and each by its own retention.
+func TestPruneJobsSchedule(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name            string
+		retention, jobs time.Duration
+		// The retentions of the prunes of an hour.
+		prunes, jobPrunes []time.Duration
+	}{
+		{"unset", 400 * day, 0, []time.Duration{400 * day}, nil},
+		{"as retention", 400 * day, 400 * day, []time.Duration{400 * day}, nil},
+		{"shorter", 400 * day, 14 * day, []time.Duration{400 * day}, []time.Duration{14 * day}},
+		{"retention forever", 0, 14 * day, nil, []time.Duration{14 * day}},
+		{"both forever", 0, 0, nil, nil},
+	} {
+		c, st, _, now := testConnector(t, func(cfg *Config) {
+			cfg.Retention = tc.retention
+			cfg.JobRetention = tc.jobs
+		})
+		c.refreshIfDue(context.Background())
+		c.pruneIfDue(context.Background())
+		c.pruneIfDue(context.Background())
+		if !slices.Equal(st.prunes, tc.prunes) || !slices.Equal(st.jobPrunes, tc.jobPrunes) {
+			t.Errorf("%s: pruned by %v, and jobs by %v; want %v and %v", tc.name, st.prunes, st.jobPrunes, tc.prunes, tc.jobPrunes)
+		}
+		*now = now.Add(time.Hour)
+		c.pruneIfDue(context.Background())
+		if len(st.prunes) != 2*len(tc.prunes) || len(st.jobPrunes) != 2*len(tc.jobPrunes) {
+			t.Errorf("%s: pruned by %v, and jobs by %v after an hour", tc.name, st.prunes, st.jobPrunes)
+		}
+	}
+}
+
+// jobPruneConnector returns a connector of testConnector that prunes by
+// retention and by job_retention; its write interval is an hour.
+func jobPruneConnector(t *testing.T) (*shawkConnector, *fakeStore, *time.Time) {
+	t.Helper()
+	c, st, _, now := testConnector(t, func(cfg *Config) {
+		cfg.Retention = 400 * 24 * time.Hour
+		cfg.JobRetention = 14 * 24 * time.Hour
+	})
+	return c, st, now
+}
+
+// wantPrunes checks how many times a step pruned, and forgets the calls.
+func wantPrunes(t *testing.T, step string, st *fakeStore, prunes, jobPrunes int) {
+	t.Helper()
+	if len(st.prunes) != prunes || len(st.jobPrunes) != jobPrunes {
+		t.Errorf("%s: pruned %d times, and jobs %d times; want %d and %d", step, len(st.prunes), len(st.jobPrunes), prunes, jobPrunes)
+	}
+	st.prunes, st.jobPrunes = nil, nil
+}
+
+// TestPruneError: after a prune that fails, both run again at the next
+// tick rather than an hour later.
+func TestPruneError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		jobs      bool // the prune that fails
+		jobPrunes int  // of the tick in which it fails
+	}{
+		{"prune", false, 0},
+		{"pruneJobs", true, 1},
+	} {
+		c, st, now := jobPruneConnector(t)
+		ctx := context.Background()
+		st.onPrune = func(jobs bool) (int64, error) {
+			if jobs == tc.jobs {
+				return 0, errFake
+			}
+			return 0, nil
+		}
+		c.tick(ctx)
+		wantPrunes(t, tc.name+" failing", st, 1, tc.jobPrunes)
+		st.onPrune = nil
+		*now = now.Add(time.Minute)
+		c.tick(ctx)
+		wantPrunes(t, tc.name+" after the failure", st, 1, 1)
+		*now = now.Add(time.Minute)
+		c.tick(ctx)
+		wantPrunes(t, tc.name+" done", st, 0, 0)
+	}
+}
+
+// TestPruneBatches: a prune goes on while its batches are full, and ends at
+// a partial one, also when rows expire all the time.
+func TestPruneBatches(t *testing.T) {
+	c, st, now := jobPruneConnector(t)
+	ctx := context.Background()
+	st.onPrune = func(jobs bool) (int64, error) {
+		n, full := len(st.prunes), 1
+		if jobs {
+			n, full = len(st.jobPrunes), 2
+		}
+		switch {
+		case n <= full:
+			return pruneBatch, nil
+		case n < 100:
+			return 1, nil
+		}
+		return 0, nil
+	}
+	c.tick(ctx)
+	wantPrunes(t, "a backlog", st, 2, 3)
+	*now = now.Add(time.Minute)
+	c.tick(ctx)
+	wantPrunes(t, "after it", st, 0, 0)
+}
+
+// TestPruneTimeBound: the prunes of a tick end together after a write
+// interval, between two batches, and go on at the next tick. One that
+// takes longer than that does not keep the other from advancing.
+func TestPruneTimeBound(t *testing.T) {
+	c, st, now := jobPruneConnector(t)
+	ctx := context.Background()
+	left := map[bool]int{false: 4, true: 5} // full batches, by whether of jobs
+	st.onPrune = func(jobs bool) (int64, error) {
+		*now = now.Add(20 * time.Minute)
+		if left[jobs] > 0 {
+			left[jobs]--
+			return pruneBatch, nil
+		}
+		return 0, nil
+	}
+	c.tick(ctx)
+	wantPrunes(t, "first tick", st, 3, 0)
+	c.tick(ctx)
+	wantPrunes(t, "second tick", st, 2, 1)
+	c.tick(ctx)
+	wantPrunes(t, "third tick", st, 1, 2)
+	c.tick(ctx)
+	wantPrunes(t, "fourth tick", st, 1, 2)
+	c.tick(ctx)
+	wantPrunes(t, "fifth tick", st, 1, 1)
+	c.tick(ctx)
+	wantPrunes(t, "done", st, 0, 0)
+
+	*now = now.Add(time.Hour)
+	st.onPrune = func(bool) (int64, error) {
+		*now = now.Add(2 * time.Hour)
+		return 0, nil
+	}
+	c.tick(ctx)
+	wantPrunes(t, "a slow prune", st, 1, 1)
+}
+
+// TestPruneJobsWaitsForRefresh: the rows of Slurm jobs are not pruned until
+// the history of dependencies was refreshed under the rules of ports of
+// the connector; the prune by retention does not wait.
+func TestPruneJobsWaitsForRefresh(t *testing.T) {
+	ctx := context.Background()
+	c, st, now := jobPruneConnector(t)
+	st.refreshErr = errFake
+	c.tick(ctx)
+	wantPrunes(t, "a refresh that fails", st, 1, 0)
+	st.refreshErr = nil
+	*now = now.Add(time.Minute)
+	c.tick(ctx)
+	wantPrunes(t, "refreshed", st, 1, 1)
+	// A refresh that fails later does not stop it.
+	st.refreshErr = errFake
+	*now = now.Add(time.Hour)
+	c.tick(ctx)
+	wantPrunes(t, "a later refresh that fails", st, 1, 1)
+
+	// The rules of ports could not be written.
+	c, st, now = jobPruneConnector(t)
+	c.cidrsSynced, st.syncErr = false, errFake
+	c.tick(ctx)
+	wantPrunes(t, "refreshed under the former rules", st, 1, 0)
+	st.syncErr = nil
+	*now = now.Add(time.Minute)
+	c.tick(ctx)
+	wantPrunes(t, "rules written", st, 1, 0)
+	*now = now.Add(refreshInterval)
+	c.tick(ctx)
+	wantPrunes(t, "refreshed under the new rules", st, 1, 1)
 }
 
 // TestSharedAddresses checks that an address several hosts hold at once,

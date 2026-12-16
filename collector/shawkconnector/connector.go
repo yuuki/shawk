@@ -63,6 +63,10 @@ type shawkConnector struct {
 	inventoryWarned map[string]time.Time
 
 	lastPrune, lastRefresh time.Time
+	// refreshed tells that the history of dependencies was refreshed since
+	// the rules of ports were written. A change of the rules rebuilds it
+	// from the edges kept, so those of Slurm jobs are not pruned before.
+	refreshed bool
 	// portRulesWarned is when rules of ports in PostgreSQL other than
 	// those of this connector were last logged.
 	portRulesWarned time.Time
@@ -355,16 +359,17 @@ func (c *shawkConnector) flushOnShutdown() {
 
 // tick does the work of a write interval: it writes the pending changes,
 // then prepares the next writes and reloads the names of peers (prepare),
-// prunes and refreshes the history of dependencies when due, and forgets
+// refreshes the history of dependencies and prunes when due, and forgets
 // what expired. Writes and the reload of peers have their own deadlines,
-// so that a slow write does not stop the names from being reloaded.
+// so that a slow write does not stop the names from being reloaded. The
+// refresh reads the edges that the prune deletes, so it comes first.
 func (c *shawkConnector) tick(ctx context.Context) {
 	c.writePending(ctx)
 	rctx, cancel := context.WithTimeout(ctx, c.cfg.WriteInterval)
 	c.prepare(rctx)
 	cancel()
-	c.pruneIfDue(ctx)
 	c.refreshIfDue(ctx)
+	c.pruneIfDue(ctx)
 	c.expire(c.now())
 }
 
@@ -424,10 +429,15 @@ func (c *shawkConnector) storeName() string {
 }
 
 // pruneIfDue deletes the rows older than the retention, once an hour, in
-// batches so that no transaction holds locks for long. With SQLite, the
-// internal peer-resolution cache always prunes on its fixed windows.
+// batches so that no transaction holds locks for long, then those of Slurm
+// jobs older than job_retention when it is shorter, once the history of
+// dependencies was refreshed. After a write interval it leaves the rest to
+// the next tick, so that the writes go on. With SQLite, the internal
+// peer-resolution cache always prunes on its fixed windows.
 func (c *shawkConnector) pruneIfDue(ctx context.Context) {
-	if (!c.cfg.useSQLite() && c.cfg.Retention == 0) || c.now().Sub(c.lastPrune) < time.Hour {
+	jobRetention := c.cfg.jobRetention()
+	all := c.cfg.useSQLite() || c.cfg.Retention != 0
+	if (!all && jobRetention == 0) || c.now().Sub(c.lastPrune) < time.Hour {
 		return
 	}
 	c.mu.Lock()
@@ -436,30 +446,68 @@ func (c *shawkConnector) pruneIfDue(ctx context.Context) {
 	if !ready {
 		return
 	}
-	var total int64
-	for range 1000 {
-		pctx, cancel := context.WithTimeout(ctx, time.Minute)
-		n, err := c.store.prune(pctx, c.cfg.Retention, pruneBatch)
-		cancel()
-		if err != nil {
-			if c.cfg.useSQLite() {
-				c.log.Error("deleting expired rows from SQLite cache", zap.Error(err))
-			} else {
-				c.log.Error("deleting rows older than the retention", zap.Error(err))
-			}
+	until := c.now().Add(c.cfg.WriteInterval)
+	if all {
+		total, done, err := c.pruneBatches(ctx, until, func(ctx context.Context) (int64, error) {
+			return c.store.prune(ctx, c.cfg.Retention, pruneBatch)
+		})
+		switch {
+		case err != nil && c.cfg.useSQLite():
+			c.log.Error("deleting expired rows from SQLite cache", zap.Error(err))
+			return
+		case err != nil:
+			c.log.Error("deleting rows older than the retention", zap.Error(err))
+			return
+		case total > 0 && c.cfg.useSQLite():
+			c.log.Info("deleted expired rows from SQLite cache", zap.Int64("rows", total))
+		case total > 0:
+			c.log.Info("deleted rows older than the retention", zap.Int64("rows", total), zap.Duration("retention", c.cfg.Retention))
+		}
+		if !done {
 			return
 		}
-		total += n
-		if n == 0 {
-			break
+	}
+	if jobRetention > 0 {
+		if !c.refreshed {
+			return
+		}
+		total, done, err := c.pruneBatches(ctx, until, func(ctx context.Context) (int64, error) {
+			return c.store.pruneJobs(ctx, jobRetention, pruneBatch)
+		})
+		if err != nil {
+			c.log.Error("deleting rows of Slurm jobs older than the job retention", zap.Error(err))
+			return
+		}
+		if total > 0 {
+			c.log.Info("deleted rows of Slurm jobs older than the job retention", zap.Int64("rows", total), zap.Duration("job_retention", jobRetention))
+		}
+		if !done {
+			return
 		}
 	}
 	c.lastPrune = c.now()
-	if total > 0 {
-		if c.cfg.useSQLite() {
-			c.log.Info("deleted expired rows from SQLite cache", zap.Int64("rows", total))
-		} else {
-			c.log.Info("deleted rows older than the retention", zap.Int64("rows", total), zap.Duration("retention", c.cfg.Retention))
+}
+
+// pruneBatches calls prune, each call within a minute, until it deletes
+// fewer than pruneBatch rows, so that no table had more, or the time is
+// past until. It does not cut a call short, and makes one even when the
+// time is past, so that every prune advances at each tick. It returns the
+// rows deleted, and whether it deleted all.
+func (c *shawkConnector) pruneBatches(ctx context.Context, until time.Time, prune func(context.Context) (int64, error)) (int64, bool, error) {
+	var total int64
+	for {
+		pctx, cancel := context.WithTimeout(ctx, time.Minute)
+		n, err := prune(pctx)
+		cancel()
+		if err != nil {
+			return total, false, err
+		}
+		total += n
+		if n < pruneBatch {
+			return total, true, nil
+		}
+		if !c.now().Before(until) {
+			return total, false, nil
 		}
 	}
 }
@@ -475,7 +523,7 @@ func (c *shawkConnector) refreshIfDue(ctx context.Context) {
 		return
 	}
 	c.mu.Lock()
-	ready := c.ready
+	ready, synced := c.ready, c.cidrsSynced
 	c.mu.Unlock()
 	if !ready {
 		return
@@ -488,6 +536,7 @@ func (c *shawkConnector) refreshIfDue(ctx context.Context) {
 		return
 	}
 	c.lastRefresh = c.now()
+	c.refreshed = c.refreshed || synced
 }
 
 // checkPortRules logs, at most once an hour, that the rules of ports in

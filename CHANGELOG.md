@@ -1,7 +1,29 @@
 ## Unreleased
 
+### Added
+
+* `job_retention` of the connector keeps the rows of the processes of
+  Slurm jobs (units `slurm/...`) in PostgreSQL for less than `retention`:
+  their edges, Unix edges and listeners last seen before it, then the
+  processes no row refers to, are deleted hourly by `shawk.prune_jobs()`.
+  Jobs that listen on a new port at every run (Ray, the bootstrap of
+  NCCL, torch distributed) grow these rows with the runs rather than with
+  the dependencies. The dependencies between services
+  (`known_dependencies`) and the rows of other processes keep
+  `retention`. 0, the default, is `retention`; otherwise it must be at
+  least 24h and at most `retention`. It is refused with `sqlite`. Set
+  `port_agnostic_services` and `dynamic_ports` before or together with it:
+  under a rule added later, the dependencies of jobs whose rows are gone
+  are new once (`docs/design.md` §5.1).
+
 ### Changed
 
+* The hourly prune of the connector ends at the first batch that is not
+  full, and stops after a `write_interval` to go on after the next write:
+  with a large backlog, or rows that expire all the time, it held up the
+  writes, heartbeats included, until it found nothing to delete, for up to
+  1000 batches. It now runs after the refresh of `known_dependencies`
+  rather than before it.
 * The agent, the collector and `shawk-migrate` build with Go 1.27.5, the
   security release of 2026-12-08 (`encoding/json`, `encoding/json/v2`,
   `mime`, `mime/multipart` and `net/http`). The VM of
@@ -31,6 +53,11 @@
   failed connection gives its cause and the SQLSTATE of the server. The
   flags, the variable and the exit statuses are unchanged
   (`docs/design.md` §6).
+
+**Upgrading.** Apply the migration `0004_prune_jobs.sql` with
+`shawk-migrate`, or let the connector apply it with `postgres.migrate`: a
+connector of this version waits at start until the schema has it. It adds
+the function `shawk.prune_jobs()` and changes nothing else.
 
 ## [v0.11.0](https://github.com/yuuki/shawk/compare/v0.10.1...v0.11.0) (2026-11-26)
 

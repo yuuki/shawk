@@ -214,8 +214,8 @@ sudo systemctl restart shawk-collector
 The embedded SQLite database is internal to one collector process (protected
 by an exclusive lock file) and keeps peer-resolution state only (up to 30
 days). Long-term history, change alerts, `unobserved()` coverage gaps,
-multi-hop walks, `job_users`, `node_states_file` and `maintenance_file`
-require PostgreSQL mode.
+multi-hop walks, `job_users`, `job_retention`, `node_states_file` and
+`maintenance_file` require PostgreSQL mode.
 
 ## Upgrading
 
