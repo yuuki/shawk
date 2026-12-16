@@ -435,6 +435,8 @@ type fakeStore struct {
 	ports   *portRules
 	trans   []translation
 	refresh int
+	// onRebuild runs outside the lock, concurrently with writes.
+	onRebuild func(context.Context) error
 	// syncErr and refreshErr fail syncConfig and refreshDependencies.
 	syncErr, refreshErr error
 	// ruleKeys replaces the rules of ports read back when not nil.
@@ -527,11 +529,14 @@ func (s *fakeStore) syncMaintenance(_ context.Context, windows []maintenanceWind
 	return nil
 }
 
-func (s *fakeStore) refreshDependencies(context.Context) (int64, error) {
+func (s *fakeStore) refreshDependencies(ctx context.Context, rebuild bool) error {
+	if rebuild {
+		return s.onRebuild(ctx)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh++
-	return 0, s.refreshErr
+	return s.refreshErr
 }
 
 func (s *fakeStore) migrate(context.Context) ([]string, error) {

@@ -233,7 +233,8 @@ func TestPGConfigWaitsForMigration(t *testing.T) {
 	}{
 		{"syncConfig", func() error { return st.syncConfig(ctx, nil, nil, nil) }},
 		{"syncInventory", func() error { return st.syncInventory(ctx, inv, time.Now()) }},
-		{"refreshDependencies", func() error { _, err := st.refreshDependencies(ctx); return err }},
+		{"refreshDependencies", func() error { return st.refreshDependencies(ctx, false) }},
+		{"rebuildDependencies", func() error { return st.refreshDependencies(ctx, true) }},
 	} {
 		var pgErr *pgconn.PgError
 		if err := w.write(); !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
@@ -709,7 +710,7 @@ func TestPGPruneJobs(t *testing.T) {
 	execAll(t, conn, `
 INSERT INTO shawk.listener_owners (host_id, process_id, proto, addr, port, netns, first_seen, last_seen)
 SELECT host_id, id, 'tcp', '0.0.0.0', 40003, 1, first_seen, now() FROM shawk.processes WHERE comm = 'torchrun'`)
-	if _, err := c.store.refreshDependencies(ctx); err != nil {
+	if err := c.store.refreshDependencies(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	const tables = `
@@ -759,6 +760,68 @@ UNION ALL SELECT 'processes', string_agg(comm, ',' ORDER BY comm) FROM shawk.pro
 	}
 }
 
+func waitForRebuild(t *testing.T, c *shawkConnector) {
+	t.Helper()
+	if c.rebuildDone == nil {
+		t.Fatal("no rebuild started")
+	}
+	select {
+	case <-c.rebuildDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("rebuild did not finish")
+	}
+}
+
+// interruptRebuild holds a rebuild at its last INSERT and cancels it.
+// While it holds the refresh lock, writes go on and even a connector
+// that refreshed before the change of rules cannot prune jobs.
+func interruptRebuild(t *testing.T, conn *pgx.Conn, c *shawkConnector, other store) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now()
+	execAll(t, conn, "BEGIN", "LOCK shawk.known_dependencies_state IN SHARE MODE")
+	attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.tick(attempt)
+	for {
+		var waiting bool
+		if err := conn.QueryRow(attempt, `SELECT EXISTS (SELECT FROM pg_locks
+			WHERE relation = 'shawk.known_dependencies_state'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := other.refreshDependencies(attempt, false); !errors.Is(err, errRefreshBusy) {
+		t.Fatalf("refresh during a rebuild: %v", err)
+	}
+	if _, err := other.pruneJobs(attempt, c.cfg.JobRetention, pruneBatch); !errors.Is(err, errRebuildNeeded) {
+		t.Fatalf("pruning during a rebuild: %v", err)
+	}
+	// The only connection of the pool is still available for writes.
+	h := newHostChanges(hostKey("m-test", "test"))
+	h.setHost("m-test", "test", "5.14", "test", now)
+	h.addSession(now, sessionRow{lastHeartbeat: now, netnsScope: "all"})
+	if err := c.store.write(attempt, h); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	waitForRebuild(t, c)
+	execAll(t, conn, "COMMIT")
+	// pgx sends cancellation asynchronously. Wait for PostgreSQL to
+	// roll back the interrupted transaction before driving the next tick.
+	wait, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	if _, err := conn.Exec(wait, `SELECT pg_advisory_xact_lock($1)`, int64(refreshLock)); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryStrings(t, conn, `SELECT count(*) FROM shawk.known_dependencies_state`); !slices.Equal(got, []string{"0"}) {
+		t.Fatalf("state after interruption = %q", got)
+	}
+}
+
 // TestPGJobRetentionWithPortRule: a dependency between jobs, known from a
 // run before job_retention, is not new when job_retention and slurm-job in
 // port_agnostic_services are set in one change of the configuration: the
@@ -790,15 +853,24 @@ func TestPGJobRetentionWithPortRule(t *testing.T) {
 	before, _ := pgConnectorOn(t, dsn, nil)
 	run(before, 40001, now.Add(-20*24*time.Hour))
 	before.tick(ctx)
+	waitForRebuild(t, before)
+	before.tick(ctx)
 	const known = `SELECT client_service, server_service, port FROM shawk.known_dependencies`
 	if got := queryStrings(t, conn, known); !slices.Equal(got, []string{"python3 raylet 40001"}) {
 		t.Fatalf("known before the change = %q", got)
 	}
 
-	after, _ := pgConnectorOn(t, dsn, func(cfg *Config) {
+	after, _ := pgConnectorOn(t, dsn+"?pool_max_conns=1", func(cfg *Config) {
 		cfg.JobRetention = 14 * 24 * time.Hour
 		cfg.PortAgnosticServices = []string{slurmJobService}
 	})
+	interruptRebuild(t, conn, after, before.store)
+	if got := queryStrings(t, conn, `SELECT count(*) FROM shawk.edges`); !slices.Equal(got, []string{"2"}) {
+		t.Fatalf("edges after interruption = %q", got)
+	}
+	// The next tick sees that the interrupted rebuild left no state.
+	after.tick(ctx)
+	waitForRebuild(t, after)
 	after.tick(ctx)
 	if got := queryStrings(t, conn, `SELECT count(*) FROM shawk.edges`); !slices.Equal(got, []string{"0"}) {
 		t.Errorf("edges after the change = %q; the run was not pruned", got)

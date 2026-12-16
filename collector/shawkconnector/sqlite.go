@@ -1301,8 +1301,8 @@ func (s *sqliteStore) portRuleKeys(context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (s *sqliteStore) refreshDependencies(context.Context) (int64, error) {
-	return 0, nil
+func (s *sqliteStore) refreshDependencies(context.Context, bool) error {
+	return nil
 }
 
 func (s *sqliteStore) writeNodeStates(context.Context, time.Time, []nodeState) error {

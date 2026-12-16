@@ -1061,16 +1061,24 @@ it as appeared. With `job_retention` under 30 days, `kernel_chosen_ports` goes
 back only that far for jobs, and so do their names in `service_endpoints`
 for a host whose agent stopped (for any host under 7 days).
 
-The refresh of `known_dependencies` comes before the prune, and the rows of
-jobs are not pruned until the connector refreshed it once under its rules
-of ports (§5.3): a change of the rules rebuilds it from the edges kept
-(§6.1). Set the rules before or together with `job_retention`:
-`slurm-job` or a range added later cannot aggregate the dependencies of
-jobs whose edges are gone, and they are new under it once. A refresh has a
-minute, the rebuild too. If the database is too large for that, the
-connector logs at every interval that updating the history of dependencies
-failed, and keeps the rows of jobs: stop the connectors, run
-`SELECT shawk.refresh_known_dependencies()` by hand, and start them again.
+An incremental refresh of `known_dependencies` has a minute and runs
+before the prune. On a new database or after a change of the rules of
+ports (§5.3), `known_dependencies_state` is empty. The connector checks
+this under the advisory lock of the refresh and rebuilds the history from
+every edge kept (§6.1) in the background. The rebuild has an hour and a
+connection of its own outside the pool, so writes and heartbeats go on
+even with `pool_max_conns=1`. Only one connector rebuilds at a time.
+The rebuild commits the history and its state together. The next write
+interval checks the state again and resumes incremental refreshes or
+starts an interrupted rebuild over. Stopping the connector cancels its
+rebuild.
+
+`job_retention` waits for a refresh under the rules the connector wrote.
+Each batch also checks that the state row still exists and holds it until
+the batch commits, in case another connector changes the rules. Set the
+rules before or together with `job_retention`. `slurm-job` or a range
+added later cannot aggregate the dependencies of jobs whose edges are
+gone, and they are new under it once.
 
 ### 5.2 Names of peers
 

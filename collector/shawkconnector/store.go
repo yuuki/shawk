@@ -51,9 +51,9 @@ type store interface {
 	inventoryFailed(ctx context.Context, failedAt time.Time, msg string) error
 	// inventory reads the inventory last written, nil if there is none.
 	inventory(ctx context.Context) (*inventory, error)
-	// refreshDependencies brings the history of dependencies between
-	// services up to date.
-	refreshDependencies(ctx context.Context) (int64, error)
+	// refreshDependencies returns errRebuildNeeded if the whole history
+	// must be read and rebuild is false. A rebuild uses its own connection.
+	refreshDependencies(ctx context.Context, rebuild bool) error
 	// writeNodeStates records the states of nodes read from Slurm at a
 	// time.
 	writeNodeStates(ctx context.Context, at time.Time, nodes []nodeState) error
@@ -1047,19 +1047,56 @@ ON CONFLICT DO NOTHING`,
 	})
 }
 
-// refreshDependencies refreshes known_dependencies under the lock of
-// migrations, shared, as the writes: shawk.refresh_known_dependencies()
-// does not take it itself. It runs in READ COMMITTED, so that the refresh
-// reads the tables as a migration it waited for left them.
-func (s *pgStore) refreshDependencies(ctx context.Context) (int64, error) {
-	var n int64
-	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+var (
+	errRebuildNeeded = errors.New("known_dependencies needs a rebuild")
+	errRefreshBusy   = errors.New("another connector is refreshing known_dependencies")
+)
+
+// refreshLock is the advisory lock of shawk.refresh_known_dependencies()
+// and shawk.aggregate_known_dependencies(), which syncConfig holds until
+// it clears known_dependencies_state and commits.
+const refreshLock = 0x73686178 // "shax"
+
+func (s *pgStore) refreshDependencies(ctx context.Context, rebuild bool) error {
+	// Read the state after taking both locks, even when the database
+	// defaults to a snapshot from before a migration or a change of rules.
+	opts := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+	refresh := func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, int64(migrationLock)); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT shawk.refresh_known_dependencies()`).Scan(&n)
-	})
-	return n, err
+		// The function returns 0 both when busy and when up to date.
+		// Take its lock here so a skipped call cannot let a prune through
+		// or a change of rules turn an incremental refresh into a rebuild.
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(refreshLock)).Scan(&locked); err != nil {
+			return err
+		}
+		if !locked {
+			return errRefreshBusy
+		}
+		if !rebuild {
+			var ready bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM shawk.known_dependencies_state)`).Scan(&ready); err != nil {
+				return err
+			}
+			if !ready {
+				return errRebuildNeeded
+			}
+		}
+		_, err := tx.Exec(ctx, `SELECT shawk.refresh_known_dependencies()`)
+		return err
+	}
+	if !rebuild {
+		return pgx.BeginTxFunc(ctx, s.pool, opts, refresh)
+	}
+	// Leave the pool to writes even with pool_max_conns=1.
+	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	return pgx.BeginTxFunc(ctx, conn, opts, refresh)
 }
 
 func (s *pgStore) prune(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
@@ -1073,8 +1110,22 @@ FROM (SELECT now() - make_interval(secs => $1) AS c) t`,
 
 func (s *pgStore) pruneJobs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
 	var n int64
-	err := s.pool.QueryRow(ctx, `SELECT shawk.prune_jobs(now() - make_interval(secs => $1), $2)`,
-		retention.Seconds(), maxRows).Scan(&n)
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, int64(migrationLock)); err != nil {
+			return err
+		}
+		// Another connector may have changed the rules since our last
+		// refresh. Keep the state row from being deleted during this batch.
+		tag, err := tx.Exec(ctx, `SELECT FROM shawk.known_dependencies_state FOR KEY SHARE`)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errRebuildNeeded
+		}
+		return tx.QueryRow(ctx, `SELECT shawk.prune_jobs(now() - make_interval(secs => $1), $2)`,
+			retention.Seconds(), maxRows).Scan(&n)
+	})
 	return n, err
 }
 

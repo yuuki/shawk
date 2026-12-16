@@ -67,6 +67,9 @@ type shawkConnector struct {
 	// the rules of ports were written. A change of the rules rebuilds it
 	// from the edges kept, so those of Slurm jobs are not pruned before.
 	refreshed bool
+	// rebuildDone is closed when the one background rebuild ends.
+	// Only the loop sets it and reads it.
+	rebuildDone <-chan struct{}
 	// portRulesWarned is when rules of ports in PostgreSQL other than
 	// those of this connector were last logged.
 	portRulesWarned time.Time
@@ -341,6 +344,9 @@ func (c *shawkConnector) loop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			c.flushOnShutdown()
+			if c.rebuildDone != nil {
+				<-c.rebuildDone
+			}
 			return
 		case <-t.C:
 			c.tick(ctx)
@@ -474,6 +480,11 @@ func (c *shawkConnector) pruneIfDue(ctx context.Context) {
 		total, done, err := c.pruneBatches(ctx, until, func(ctx context.Context) (int64, error) {
 			return c.store.pruneJobs(ctx, jobRetention, pruneBatch)
 		})
+		if errors.Is(err, errRebuildNeeded) {
+			c.refreshed = false
+			c.lastRefresh = time.Time{}
+			return
+		}
 		if err != nil {
 			c.log.Error("deleting rows of Slurm jobs older than the job retention", zap.Error(err))
 			return
@@ -517,10 +528,22 @@ func (c *shawkConnector) pruneBatches(ctx context.Context, until time.Time, prun
 // is brought up to date.
 const refreshInterval = 5 * time.Minute
 
+const rebuildTimeout = time.Hour
+
 // refreshIfDue brings the history of dependencies up to date.
 func (c *shawkConnector) refreshIfDue(ctx context.Context) {
 	if c.cfg.useSQLite() || c.now().Sub(c.lastRefresh) < refreshInterval {
 		return
+	}
+	if c.rebuildDone != nil {
+		select {
+		case <-c.rebuildDone:
+			// Check the state again under the lock. This also catches up
+			// with writes since a long rebuild started, or retries a failure.
+			c.rebuildDone = nil
+		default:
+			return
+		}
 	}
 	c.mu.Lock()
 	ready, synced := c.ready, c.cidrsSynced
@@ -531,12 +554,43 @@ func (c *shawkConnector) refreshIfDue(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	c.checkPortRules(rctx)
-	if _, err := c.store.refreshDependencies(rctx); err != nil {
+	err := c.store.refreshDependencies(rctx, false)
+	switch {
+	case errors.Is(err, errRefreshBusy):
+		return
+	case errors.Is(err, errRebuildNeeded):
+		c.refreshed = false
+		if synced {
+			done := make(chan struct{})
+			c.rebuildDone = done
+			go c.rebuildDependencies(ctx, done)
+		}
+		return
+	case err != nil:
 		c.log.Error("updating the history of dependencies", zap.Error(err))
 		return
 	}
 	c.lastRefresh = c.now()
 	c.refreshed = c.refreshed || synced
+}
+
+// rebuildDependencies runs outside the write interval, with the lifetime
+// of the loop. Only a committed refresh leaves a state row for the next tick.
+func (c *shawkConnector) rebuildDependencies(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+	rctx, cancel := context.WithTimeout(ctx, rebuildTimeout)
+	defer cancel()
+	err := c.store.refreshDependencies(rctx, true)
+	switch {
+	case err == nil, errors.Is(err, errRefreshBusy), ctx.Err() != nil:
+		return
+	case errors.Is(rctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		c.log.Error("rebuilding known_dependencies timed out; retrying at the next write interval. "+
+			"If it keeps timing out, stop the connectors, run SELECT shawk.refresh_known_dependencies() and restart them",
+			zap.Duration("timeout", rebuildTimeout), zap.Error(err))
+	default:
+		c.log.Error("rebuilding known_dependencies failed; retrying at the next write interval", zap.Error(err))
+	}
 }
 
 // checkPortRules logs, at most once an hour, that the rules of ports in
