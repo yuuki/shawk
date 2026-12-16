@@ -208,7 +208,11 @@ func (pa *sqlitePeerAddrs) add(r sqliteAddrRow, cut sqlitePeerCutoffs, hosts sql
 	k := r.sqliteHostAddrKey
 	if _, ok := hosts.recent[r.hostID]; ok {
 		pa.hostMaxLast[r.hostID] = max(pa.hostMaxLast[r.hostID], r.last)
-		pa.mine[k] = max(pa.mine[k], r.last)
+		// Not max: a key is added only for a report after the epoch, as
+		// moved walks the keys.
+		if r.last > pa.mine[k] {
+			pa.mine[k] = r.last
+		}
 	}
 	if cut.withFormer && r.last > cut.former && !r.addr.IsLoopback() {
 		cur, ok := pa.former[k]
@@ -393,8 +397,11 @@ JOIN listeners l ON l.host_id = li.host_id AND l.last_seen >= li.max_last - ?
 WHERE l.service_name IS NOT NULL`,
 		func(rows *sql.Rows) error {
 			k, seen, ok, err := scanSQLiteEndpoint(rows)
-			if err != nil || !ok {
+			if err != nil {
 				return err
+			}
+			if !ok {
+				return nil
 			}
 			if !k.addr.IsUnspecified() {
 				seen.exact = true
@@ -437,8 +444,11 @@ FROM reported r
 JOIN server_endpoints se ON se.host_id = r.host_id AND se.last_seen >= r.max_last - ?`,
 		func(rows *sql.Rows) error {
 			k, seen, ok, err := scanSQLiteEndpoint(rows)
-			if err != nil || !ok {
+			if err != nil {
 				return err
+			}
+			if !ok {
+				return nil
 			}
 			seen.exact = true
 			m.add(k, seen)
