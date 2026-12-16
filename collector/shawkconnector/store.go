@@ -786,6 +786,11 @@ ON CONFLICT DO NOTHING`, []any{dnames, dprotos, daddrs, dfrom, dto}},
 		if changed == 0 {
 			return nil
 		}
+		// During a rolling update another connector may still be rebuilding.
+		// Roll back and retry next tick instead of waiting in the write loop.
+		if err := tryRefreshLock(ctx, tx, false); err != nil {
+			return err
+		}
 		// The rules changed: the dependencies known on the ports of a new
 		// rule are known on port 0 too, so that they are not new under it,
 		// and known_dependencies is rebuilt from every edge at the next
@@ -1049,13 +1054,30 @@ ON CONFLICT DO NOTHING`,
 
 var (
 	errRebuildNeeded = errors.New("known_dependencies needs a rebuild")
-	errRefreshBusy   = errors.New("another connector is refreshing known_dependencies")
+	errRefreshBusy   = errors.New("known_dependencies is busy")
 )
 
 // refreshLock is the advisory lock of shawk.refresh_known_dependencies()
 // and shawk.aggregate_known_dependencies(), which syncConfig holds until
 // it clears known_dependencies_state and commits.
 const refreshLock = 0x73686178 // "shax"
+
+// tryRefreshLock is called after taking the migration lock. Prunes can run
+// together, but a refresh or a change of rules needs the lock exclusively.
+func tryRefreshLock(ctx context.Context, tx pgx.Tx, shared bool) error {
+	query := `SELECT pg_try_advisory_xact_lock($1)`
+	if shared {
+		query = `SELECT pg_try_advisory_xact_lock_shared($1)`
+	}
+	var locked bool
+	if err := tx.QueryRow(ctx, query, int64(refreshLock)).Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return errRefreshBusy
+	}
+	return nil
+}
 
 func (s *pgStore) refreshDependencies(ctx context.Context, rebuild bool) error {
 	// Read the state after taking both locks, even when the database
@@ -1068,12 +1090,8 @@ func (s *pgStore) refreshDependencies(ctx context.Context, rebuild bool) error {
 		// The function returns 0 both when busy and when up to date.
 		// Take its lock here so a skipped call cannot let a prune through
 		// or a change of rules turn an incremental refresh into a rebuild.
-		var locked bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(refreshLock)).Scan(&locked); err != nil {
+		if err := tryRefreshLock(ctx, tx, false); err != nil {
 			return err
-		}
-		if !locked {
-			return errRefreshBusy
 		}
 		if !rebuild {
 			var ready bool
@@ -1101,10 +1119,20 @@ func (s *pgStore) refreshDependencies(ctx context.Context, rebuild bool) error {
 
 func (s *pgStore) prune(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
 	var n int64
-	err := s.pool.QueryRow(ctx, `
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, int64(migrationLock)); err != nil {
+			return err
+		}
+		// Another connector may be rebuilding. A DELETE of a dependency
+		// it is updating would hold up the write loop until it commits.
+		if err := tryRefreshLock(ctx, tx, true); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `
 SELECT shawk.prune(c, $2) + shawk.prune_node_states(c, $2)
 FROM (SELECT now() - make_interval(secs => $1) AS c) t`,
-		retention.Seconds(), maxRows).Scan(&n)
+			retention.Seconds(), maxRows).Scan(&n)
+	})
 	return n, err
 }
 

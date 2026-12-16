@@ -797,8 +797,14 @@ func interruptRebuild(t *testing.T, conn *pgx.Conn, c *shawkConnector, other sto
 	if err := other.refreshDependencies(attempt, false); !errors.Is(err, errRefreshBusy) {
 		t.Fatalf("refresh during a rebuild: %v", err)
 	}
-	if _, err := other.pruneJobs(attempt, c.cfg.JobRetention, pruneBatch); !errors.Is(err, errRebuildNeeded) {
+	if err := other.syncConfig(attempt, nil, nil, nil); !errors.Is(err, errRefreshBusy) {
+		t.Fatalf("changing port rules during a rebuild: %v", err)
+	}
+	if _, err := other.prune(attempt, c.cfg.Retention, pruneBatch); !errors.Is(err, errRefreshBusy) {
 		t.Fatalf("pruning during a rebuild: %v", err)
+	}
+	if _, err := other.pruneJobs(attempt, c.cfg.JobRetention, pruneBatch); !errors.Is(err, errRebuildNeeded) {
+		t.Fatalf("pruning jobs during a rebuild: %v", err)
 	}
 	// The only connection of the pool is still available for writes.
 	h := newHostChanges(hostKey("m-test", "test"))

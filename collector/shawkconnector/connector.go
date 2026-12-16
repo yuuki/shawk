@@ -441,6 +441,11 @@ func (c *shawkConnector) storeName() string {
 // the next tick, so that the writes go on. With SQLite, the internal
 // peer-resolution cache always prunes on its fixed windows.
 func (c *shawkConnector) pruneIfDue(ctx context.Context) {
+	// The general prune also deletes from known_dependencies. Leave it
+	// due until the rebuild finishes, including while it opens its connection.
+	if c.rebuildDone != nil {
+		return
+	}
 	jobRetention := c.cfg.jobRetention()
 	all := c.cfg.useSQLite() || c.cfg.Retention != 0
 	if (!all && jobRetention == 0) || c.now().Sub(c.lastPrune) < time.Hour {
@@ -458,6 +463,8 @@ func (c *shawkConnector) pruneIfDue(ctx context.Context) {
 			return c.store.prune(ctx, c.cfg.Retention, pruneBatch)
 		})
 		switch {
+		case errors.Is(err, errRefreshBusy):
+			return
 		case err != nil && c.cfg.useSQLite():
 			c.log.Error("deleting expired rows from SQLite cache", zap.Error(err))
 			return
@@ -535,7 +542,8 @@ func (c *shawkConnector) refreshIfDue(ctx context.Context) {
 	if c.cfg.useSQLite() || c.now().Sub(c.lastRefresh) < refreshInterval {
 		return
 	}
-	if c.rebuildDone != nil {
+	retry := c.rebuildDone != nil
+	if retry {
 		select {
 		case <-c.rebuildDone:
 			// Check the state again under the lock. This also catches up
@@ -560,11 +568,17 @@ func (c *shawkConnector) refreshIfDue(ctx context.Context) {
 		return
 	case errors.Is(err, errRebuildNeeded):
 		c.refreshed = false
-		if synced {
-			done := make(chan struct{})
-			c.rebuildDone = done
-			go c.rebuildDependencies(ctx, done)
+		if !synced {
+			return
 		}
+		if retry {
+			// Keep ordinary retention moving even if every rebuild fails.
+			// Job pruning still waits for the state row.
+			c.pruneIfDue(ctx)
+		}
+		done := make(chan struct{})
+		c.rebuildDone = done
+		go c.rebuildDependencies(ctx, done)
 		return
 	case err != nil:
 		c.log.Error("updating the history of dependencies", zap.Error(err))
@@ -581,6 +595,7 @@ func (c *shawkConnector) rebuildDependencies(ctx context.Context, done chan<- st
 	rctx, cancel := context.WithTimeout(ctx, rebuildTimeout)
 	defer cancel()
 	err := c.store.refreshDependencies(rctx, true)
+	var pgErr *pgconn.PgError
 	switch {
 	case err == nil, errors.Is(err, errRefreshBusy), ctx.Err() != nil:
 		return
@@ -588,6 +603,12 @@ func (c *shawkConnector) rebuildDependencies(ctx context.Context, done chan<- st
 		c.log.Error("rebuilding known_dependencies timed out; retrying at the next write interval. "+
 			"If it keeps timing out, stop the connectors, run SELECT shawk.refresh_known_dependencies() and restart them",
 			zap.Duration("timeout", rebuildTimeout), zap.Error(err))
+	case errors.As(err, &pgErr) && pgErr.Code == "57014":
+		// PostgreSQL uses query_canceled for both statement_timeout and
+		// explicit cancellation. Its message may be localized.
+		c.log.Error("PostgreSQL canceled the rebuild of known_dependencies; retrying at the next write interval. "+
+			"Check statement_timeout for the connector. To rebuild manually, stop the connectors, "+
+			"run SELECT shawk.refresh_known_dependencies() with a sufficient timeout and restart them", zap.Error(err))
 	default:
 		c.log.Error("rebuilding known_dependencies failed; retrying at the next write interval", zap.Error(err))
 	}

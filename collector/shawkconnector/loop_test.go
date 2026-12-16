@@ -294,12 +294,12 @@ func TestLoopRebuild(t *testing.T) {
 			if len(st.writes) != i || len(st.writes[i-1].sessions) == 0 {
 				t.Fatalf("tick %d: missing heartbeat (%d writes)", i, len(st.writes))
 			}
-			if rebuilds != 1 || (i < 5 && len(st.jobPrunes) != 0) {
-				t.Fatalf("tick %d: %d rebuilds, %d job prunes", i, rebuilds, len(st.jobPrunes))
+			if rebuilds != 1 || (i < 5 && (len(st.prunes) != 0 || len(st.jobPrunes) != 0)) {
+				t.Fatalf("tick %d: %d rebuilds, %d prunes, %d job prunes", i, rebuilds, len(st.prunes), len(st.jobPrunes))
 			}
 		}
-		if len(st.jobPrunes) != 1 || st.refresh != 2 {
-			t.Errorf("after the rebuild: %d job prunes, %d refreshes", len(st.jobPrunes), st.refresh)
+		if len(st.prunes) != 1 || len(st.jobPrunes) != 1 || st.refresh != 2 {
+			t.Errorf("after the rebuild: %d prunes, %d job prunes, %d refreshes", len(st.prunes), len(st.jobPrunes), st.refresh)
 		}
 	})
 }

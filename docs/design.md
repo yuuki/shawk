@@ -1071,7 +1071,14 @@ even with `pool_max_conns=1`. Only one connector rebuilds at a time.
 The rebuild commits the history and its state together. The next write
 interval checks the state again and resumes incremental refreshes or
 starts an interrupted rebuild over. Stopping the connector cancels its
-rebuild.
+rebuild. The general prune also deletes rows of `known_dependencies`.
+It defers a batch to the next write interval if a refresh holds the lock,
+so the prune cannot stall writes waiting for a row the rebuild updates.
+If the rebuild fails, ordinary retention can run before the next attempt.
+Another connector that changes the rules while a rebuild holds the lock
+retries its configuration at the next write interval. A migration still
+needs the exclusive migration lock and can delay writes while it waits.
+PostgreSQL's `statement_timeout` still applies to the rebuild connection.
 
 `job_retention` waits for a refresh under the rules the connector wrote.
 Each batch also checks that the state row still exists and holds it until
