@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [v0.12.0](https://github.com/yuuki/shawk/compare/v0.11.1...v0.12.0) (2026-12-16)
+
 ### Added
 
 * `job_retention` of the connector keeps the rows of the processes of
@@ -24,18 +26,6 @@
   writes, heartbeats included, until it found nothing to delete, for up to
   1000 batches. It now runs after the refresh of `known_dependencies`
   rather than before it.
-* The agent, the collector and `shawk-migrate` build with Go 1.27.5, the
-  security release of 2026-12-08 (`encoding/json`, `encoding/json/v2`,
-  `mime`, `mime/multipart` and `net/http`). The VM of
-  `test/harness/slurm.sh` installs the same release.
-* The collector with the shawk connector builds with OpenTelemetry
-  Collector v0.167.0 (v1.73.0 for its stable modules); the OTLP receiver
-  is now a stable module, v1.73.0. Update Go module dependencies:
-  `google.golang.org/grpc` v1.86.0, `go.opentelemetry.io/proto/otlp`
-  v1.12.0, `github.com/jackc/pgx/v5` v5.13.0, `modernc.org/sqlite` v1.64.0
-  and `golang.org/x/sys` v0.51.0. The development tools pinned in the
-  `Makefile` move to golangci-lint v2.16.0, govulncheck v1.11.0, zizmor
-  1.33.1 and gh-actions-lock v0.5.1.
 
 ### Fixed
 
@@ -44,20 +34,6 @@
   write interval (#295). It now runs in the background on a separate
   PostgreSQL connection with an hour to finish. Writes and heartbeats
   continue while `job_retention` waits for the rebuild to commit.
-* `shawk-migrate -h` printed the value of `$SHAWK_POSTGRES_DSN` as the
-  default of `-dsn`, with its password, as did the usage that follows an
-  invalid flag. Its other errors could print the password too: usage
-  errors quoted the arguments, `-print` and `-dsn-file` errors quoted
-  their value, the parse error of pgx quoted the connection string
-  without hiding every form of its password (`password = x`, a password
-  with `@`), and a failed connection quoted the database, where a
-  malformed URL can put the password. The usage now names the variable
-  only, and these errors print no value of the command line or the
-  environment: a usage error names the flag at most
-  (`invalid value for flag -timeout (the value is not shown)`), and a
-  failed connection gives its cause and the SQLSTATE of the server. The
-  flags, the variable and the exit statuses are unchanged
-  (`docs/design.md` §6).
 
 **Upgrading.** Apply the migration `0004_prune_jobs.sql` with
 `shawk-migrate`, or let the connector apply it with `postgres.migrate`: a
