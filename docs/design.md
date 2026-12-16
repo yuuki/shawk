@@ -1703,7 +1703,8 @@ Slurm partitions and states are not labels of the metrics of shawk.
 For small to medium single-connector deployments that want shawk's
 Prometheus metrics and live 1-hop service map without running PostgreSQL,
 the connector can use an embedded SQLite store (`sqlite.path`) instead of
-`postgres` (`collector/shawkconnector/sqlite.go`). It uses pure-Go SQLite
+`postgres` (`collector/shawkconnector/sqlite.go`; `sqlite_peers.go` reads
+the peers). It uses pure-Go SQLite
 (`modernc.org/sqlite`), keeping the collector static (`CGO_ENABLED=0`) and
 compatible with `MemoryDenyWriteExecute=yes` of its systemd unit.
 

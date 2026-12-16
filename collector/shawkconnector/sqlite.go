@@ -643,522 +643,6 @@ DO UPDATE SET last_seen = max(learned_translations.last_seen, excluded.last_seen
 	return nil
 }
 
-type sqliteHostInfo struct {
-	hostname      string
-	lastSeen      int64
-	lastHeartbeat int64
-	udpTraced     bool
-	peerFold      string
-	peerInternal  []netip.Prefix
-}
-
-type sqliteHostAddrKey struct {
-	hostID string
-	addr   netip.Addr
-}
-
-func (s *sqliteStore) peers(ctx context.Context, learnedTTL, formerWindow time.Duration) (peerRows, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out peerRows
-	now := s.now()
-	recentCutoff := now.Add(-30 * 24 * time.Hour).UnixNano()
-	aliveCutoff := now.Add(-aliveWindow).UnixNano()
-	var formerCutoff int64
-	hostCutoff := recentCutoff
-	if formerWindow > 0 {
-		formerCutoff = now.Add(-formerWindow).UnixNano()
-		if formerCutoff < hostCutoff {
-			hostCutoff = formerCutoff
-		}
-	}
-
-	allHosts := map[string]sqliteHostInfo{}
-	recentHosts := map[string]sqliteHostInfo{}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, hostname, last_seen, last_heartbeat, udp_traced, peer_fold, peer_internal
-FROM hosts
-WHERE last_seen > ?`, hostCutoff)
-	if err != nil {
-		return out, err
-	}
-	for rows.Next() {
-		var id string
-		var hi sqliteHostInfo
-		var udp int
-		var internal sql.NullString
-		if err := rows.Scan(&id, &hi.hostname, &hi.lastSeen, &hi.lastHeartbeat, &udp, &hi.peerFold, &internal); err != nil {
-			rows.Close()
-			return out, err
-		}
-		hi.udpTraced = udp != 0
-		if internal.Valid {
-			var ps []string
-			if err := json.Unmarshal([]byte(internal.String), &ps); err == nil {
-				hi.peerInternal = parsePrefixes(ps)
-			}
-		}
-		allHosts[id] = hi
-		if hi.lastSeen > recentCutoff {
-			recentHosts[id] = hi
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return out, err
-	}
-	rows.Close()
-
-	// Scan relevant host_addrs once to compute currentAddrs, moved addresses,
-	// agentAddrs and formerHolders with the same semantics as PostgreSQL.
-	type addrPeriod struct {
-		first, last int64
-	}
-	type rawAddr struct {
-		hostID string
-		addr   netip.Addr
-		first  int64
-		last   int64
-	}
-	var allAddrs []rawAddr
-	hostMaxLast := map[string]int64{}
-	mine := map[sqliteHostAddrKey]int64{}
-	newest := map[netip.Addr]int64{}
-	formerByAddrHost := map[sqliteHostAddrKey]addrPeriod{}
-
-	rows, err = s.db.QueryContext(ctx, `
-SELECT host_id, addr, first_seen, last_seen
-FROM host_addrs
-WHERE last_seen > ?`, hostCutoff)
-	if err != nil {
-		return out, err
-	}
-	for rows.Next() {
-		var hostID, addrStr string
-		var first, last int64
-		if err := rows.Scan(&hostID, &addrStr, &first, &last); err != nil {
-			rows.Close()
-			return out, err
-		}
-		a, err := netip.ParseAddr(addrStr)
-		if err != nil {
-			continue
-		}
-		a = a.Unmap()
-		allAddrs = append(allAddrs, rawAddr{hostID: hostID, addr: a, first: first, last: last})
-		if first > newest[a] {
-			newest[a] = first
-		}
-		if _, ok := recentHosts[hostID]; ok {
-			if last > hostMaxLast[hostID] {
-				hostMaxLast[hostID] = last
-			}
-			k := sqliteHostAddrKey{hostID: hostID, addr: a}
-			if last > mine[k] {
-				mine[k] = last
-			}
-		}
-		if formerWindow > 0 && last > formerCutoff && !a.IsLoopback() {
-			k := sqliteHostAddrKey{hostID: hostID, addr: a}
-			cur, ok := formerByAddrHost[k]
-			if !ok || last > cur.last || (last == cur.last && first > cur.first) {
-				formerByAddrHost[k] = addrPeriod{first: first, last: last}
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return out, err
-	}
-	rows.Close()
-
-	moved := map[sqliteHostAddrKey]bool{}
-	for k, myLast := range mine {
-		if !k.addr.IsLoopback() && newest[k.addr] > myLast+int64(aliveWindow) {
-			moved[k] = true
-		}
-	}
-
-	currentAddrs := map[string]map[netip.Addr]bool{}
-	aliveAddrs := map[sqliteHostAddrKey]int64{}
-	for _, r := range allAddrs {
-		hi, ok := recentHosts[r.hostID]
-		if !ok {
-			continue
-		}
-		if r.last >= hostMaxLast[r.hostID]-int64(aliveWindow) {
-			m := currentAddrs[r.hostID]
-			if m == nil {
-				m = map[netip.Addr]bool{}
-				currentAddrs[r.hostID] = m
-			}
-			m[r.addr] = true
-		}
-		if hi.lastHeartbeat > aliveCutoff && r.last > aliveCutoff {
-			k := sqliteHostAddrKey{hostID: r.hostID, addr: r.addr}
-			if r.last > aliveAddrs[k] {
-				aliveAddrs[k] = r.last
-			}
-		}
-	}
-	for k, seen := range aliveAddrs {
-		hi := recentHosts[k.hostID]
-		out.agents = append(out.agents, agentAddrRow{
-			addr: k.addr,
-			host: k.hostID,
-			seen: time.Unix(0, seen).UTC(),
-			agent: agentHost{
-				seen:      time.Unix(0, hi.lastHeartbeat).UTC(),
-				udpTraced: hi.udpTraced,
-				name:      hi.hostname,
-				fold:      hi.peerFold,
-				internal:  hi.peerInternal,
-			},
-		})
-	}
-
-	if formerWindow > 0 {
-		type candidate struct {
-			hostID string
-			addrPeriod
-		}
-		byAddr := map[netip.Addr][]candidate{}
-		for k, p := range formerByAddrHost {
-			byAddr[k.addr] = append(byAddr[k.addr], candidate{hostID: k.hostID, addrPeriod: p})
-		}
-		for a, cs := range byAddr {
-			best := cs[0]
-			for _, c := range cs[1:] {
-				if c.last > best.last || (c.last == best.last && c.hostID < best.hostID) {
-					best = c
-				}
-			}
-			shared := false
-			for _, o := range cs {
-				if o.hostID != best.hostID && o.last > best.first+int64(shareWindow) {
-					shared = true
-					break
-				}
-			}
-			if shared {
-				continue
-			}
-			hi, ok := allHosts[best.hostID]
-			if !ok {
-				continue
-			}
-			out.former = append(out.former, formerHolderRow{
-				addr: a,
-				formerHolder: formerHolder{
-					host:     best.hostID,
-					name:     hi.hostname,
-					lastSeen: time.Unix(0, best.last).UTC(),
-				},
-			})
-		}
-	}
-
-	if out.endpoints, err = s.queryServiceEndpoints(ctx, recentCutoff, currentAddrs, moved); err != nil {
-		return out, err
-	}
-	if out.clients, err = s.queryClientEndpoints(ctx, now.Add(-time.Hour).UnixNano()); err != nil {
-		return out, err
-	}
-	if out.unix, err = s.queryUnixEndpoints(ctx, recentCutoff); err != nil {
-		return out, err
-	}
-	if out.learned, err = s.queryLearnedTranslations(ctx, now.Add(-learnedTTL).UnixNano()); err != nil {
-		return out, err
-	}
-	return out, nil
-}
-
-func (s *sqliteStore) queryServiceEndpoints(
-	ctx context.Context,
-	recentCutoff int64,
-	currentAddrs map[string]map[netip.Addr]bool,
-	moved map[sqliteHostAddrKey]bool,
-) ([]endpointRow, error) {
-	type groupKey struct {
-		addr    netip.Addr
-		port    uint16
-		proto   string
-		hostID  string
-		service string
-	}
-	type groupVal struct {
-		lastSeen int64
-		exact    bool
-		slurmJob bool
-	}
-	merged := map[groupKey]*groupVal{}
-	add := func(hostID, proto string, addr netip.Addr, port uint16, service string, lastSeen int64, exact, slurmJob bool) {
-		if moved[sqliteHostAddrKey{hostID: hostID, addr: addr}] {
-			return
-		}
-		k := groupKey{addr: addr, port: port, proto: proto, hostID: hostID, service: service}
-		v := merged[k]
-		if v == nil {
-			merged[k] = &groupVal{lastSeen: lastSeen, exact: exact, slurmJob: slurmJob}
-			return
-		}
-		if lastSeen > v.lastSeen {
-			v.lastSeen = lastSeen
-		}
-		v.exact = v.exact || exact
-		v.slurmJob = v.slurmJob || slurmJob
-	}
-
-	rows, err := s.db.QueryContext(ctx, `
-WITH recent_hosts AS (SELECT id FROM hosts WHERE last_seen > ?),
-listened AS (
-  SELECT l.host_id, max(l.last_seen) AS max_last
-  FROM listeners l
-  JOIN recent_hosts h ON h.id = l.host_id
-  GROUP BY l.host_id
-)
-SELECT l.host_id, l.proto, l.addr, l.port, l.service_name, l.slurm_job, l.last_seen
-FROM listened li
-JOIN listeners l ON l.host_id = li.host_id AND l.last_seen >= li.max_last - ?
-WHERE l.service_name IS NOT NULL`, recentCutoff, int64(time.Hour))
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var hostID, proto, addrStr, svc string
-		var port, job int
-		var lastSeen int64
-		if err := rows.Scan(&hostID, &proto, &addrStr, &port, &svc, &job, &lastSeen); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		a, err := netip.ParseAddr(addrStr)
-		if err != nil {
-			continue
-		}
-		a = a.Unmap()
-		if !a.IsUnspecified() {
-			add(hostID, proto, a, uint16(port), svc, lastSeen, true, job != 0)
-			continue
-		}
-		for ca := range currentAddrs[hostID] {
-			if a.Is6() || ca.Is4() {
-				add(hostID, proto, ca, uint16(port), svc, lastSeen, false, job != 0)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	rows, err = s.db.QueryContext(ctx, `
-WITH recent_hosts AS (SELECT id FROM hosts WHERE last_seen > ?),
-reported AS (
-  SELECT host_id, max(max_last) AS max_last
-  FROM (
-    SELECT l.host_id, max(l.last_seen) AS max_last
-    FROM listeners l
-    JOIN recent_hosts h ON h.id = l.host_id
-    GROUP BY l.host_id
-    UNION ALL
-    SELECT se.host_id, max(se.last_seen) AS max_last
-    FROM server_endpoints se
-    JOIN recent_hosts h ON h.id = se.host_id
-    GROUP BY se.host_id
-  )
-  GROUP BY host_id
-)
-SELECT se.host_id, se.proto, se.local_addr, se.port, se.service_name, se.slurm_job, se.last_seen
-FROM reported r
-JOIN server_endpoints se ON se.host_id = r.host_id AND se.last_seen >= r.max_last - ?`, recentCutoff, int64(7*24*time.Hour))
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var hostID, proto, addrStr, svc string
-		var port, job int
-		var lastSeen int64
-		if err := rows.Scan(&hostID, &proto, &addrStr, &port, &svc, &job, &lastSeen); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		a, err := netip.ParseAddr(addrStr)
-		if err != nil {
-			continue
-		}
-		add(hostID, proto, a.Unmap(), uint16(port), svc, lastSeen, true, job != 0)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	out := make([]endpointRow, 0, len(merged))
-	for k, v := range merged {
-		svc := k.service
-		if v.slurmJob {
-			svc = slurmJobService
-		}
-		out = append(out, endpointRow{
-			key: endpointKey{addr: k.addr, port: k.port, proto: k.proto},
-			endpoint: endpoint{
-				host:     k.hostID,
-				service:  svc,
-				exact:    v.exact,
-				lastSeen: time.Unix(0, v.lastSeen).UTC(),
-			},
-		})
-	}
-	return out, nil
-}
-
-func (s *sqliteStore) queryClientEndpoints(ctx context.Context, cutoff int64) ([]clientRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT client_addr, server_addr, port, proto, host_id, service_name, slurm_job, last_seen
-FROM client_endpoints
-WHERE last_seen > ?`, cutoff)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []clientRow
-	for rows.Next() {
-		var clientStr, serverStr, proto, hostID, svc string
-		var port, job int
-		var last int64
-		if err := rows.Scan(&clientStr, &serverStr, &port, &proto, &hostID, &svc, &job, &last); err != nil {
-			return nil, err
-		}
-		ca, err1 := netip.ParseAddr(clientStr)
-		sa, err2 := netip.ParseAddr(serverStr)
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		if job != 0 {
-			svc = slurmJobService
-		}
-		out = append(out, clientRow{
-			key: clientKey{client: ca.Unmap(), server: sa.Unmap(), port: uint16(port), proto: proto},
-			endpoint: endpoint{
-				host:     hostID,
-				service:  svc,
-				exact:    true,
-				lastSeen: time.Unix(0, last).UTC(),
-			},
-		})
-	}
-	return out, rows.Err()
-}
-
-func (s *sqliteStore) queryUnixEndpoints(ctx context.Context, recentCutoff int64) ([]unixEndpointRow, error) {
-	type groupKey struct {
-		hostID  string
-		path    string
-		netns   uint64
-		service string
-	}
-	type groupVal struct {
-		lastSeen int64
-		slurmJob bool
-	}
-	merged := map[groupKey]*groupVal{}
-	rows, err := s.db.QueryContext(ctx, `
-WITH recent_hosts AS (SELECT id FROM hosts WHERE last_seen > ?),
-latest AS (
-  SELECT u.host_id, max(u.last_seen) AS max_last
-  FROM unix_listeners u
-  JOIN recent_hosts h ON h.id = u.host_id
-  GROUP BY u.host_id
-)
-SELECT u.host_id, u.path, u.netns, u.service_name, u.slurm_job, u.last_seen
-FROM latest la
-JOIN unix_listeners u ON u.host_id = la.host_id AND u.last_seen >= la.max_last - ?`, recentCutoff, int64(time.Hour))
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var hostID, path, svc string
-		var netns, lastSeen int64
-		var job int
-		if err := rows.Scan(&hostID, &path, &netns, &svc, &job, &lastSeen); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		k := groupKey{hostID: hostID, path: path, netns: uint64(netns), service: svc}
-		v := merged[k]
-		if v == nil {
-			merged[k] = &groupVal{lastSeen: lastSeen, slurmJob: job != 0}
-			continue
-		}
-		if lastSeen > v.lastSeen {
-			v.lastSeen = lastSeen
-		}
-		v.slurmJob = v.slurmJob || (job != 0)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	out := make([]unixEndpointRow, 0, len(merged))
-	for k, v := range merged {
-		svc := k.service
-		if v.slurmJob {
-			svc = slurmJobService
-		}
-		out = append(out, unixEndpointRow{
-			key:          unixKey{host: k.hostID, path: k.path},
-			unixEndpoint: unixEndpoint{netns: k.netns, service: svc},
-			lastSeen:     time.Unix(0, v.lastSeen).UTC(),
-		})
-	}
-	return out, nil
-}
-
-func (s *sqliteStore) queryLearnedTranslations(ctx context.Context, cutoff int64) ([]learnedRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT host_id, proto, netns, client_addr, virtual_addr, virtual_port,
-       source_addr, backend_addr, backend_port, last_seen
-FROM learned_translations
-WHERE last_seen > ?`, cutoff)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []learnedRow
-	for rows.Next() {
-		var r learnedRow
-		var netns, last int64
-		var client, virtual, source, backend string
-		var vport, bport int
-		if err := rows.Scan(&r.host, &r.id.proto, &netns, &client, &virtual, &vport, &source, &backend, &bport, &last); err != nil {
-			return nil, err
-		}
-		var addrs [4]netip.Addr
-		valid := true
-		for i, a := range []string{client, virtual, source, backend} {
-			addr, err := netip.ParseAddr(a)
-			if err != nil {
-				valid = false
-				break
-			}
-			addrs[i] = addr.Unmap()
-		}
-		if !valid {
-			continue
-		}
-		r.id.netns, r.id.vport, r.id.bport = uint64(netns), uint16(vport), uint16(bport)
-		r.id.client, r.id.virtual, r.id.source, r.id.backend = addrs[0], addrs[1], addrs[2], addrs[3]
-		r.lastSeen = time.Unix(0, last).UTC()
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
 // pruneJobs deletes nothing: job_retention is refused with sqlite, whose
 // tables keep their own fixed windows.
 func (s *sqliteStore) pruneJobs(context.Context, time.Duration, int) (int64, error) {
@@ -1390,40 +874,34 @@ ON CONFLICT(singleton) DO UPDATE SET failed_at = excluded.failed_at, error = exc
 func (s *sqliteStore) inventory(ctx context.Context) (*inventory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT host, slurm_node, roles_json, agent FROM inventory_hosts ORDER BY host`)
+	byName := map[string]*inventoryHost{}
+	var hosts []inventoryHost
+	err := sqliteQueryRows(ctx, s.db, `SELECT host, slurm_node, roles_json, agent FROM inventory_hosts ORDER BY host`,
+		func(rows *sql.Rows) error {
+			var h inventoryHost
+			var node sql.NullString
+			var rolesJSON string
+			var agent int
+			if err := rows.Scan(&h.name, &node, &rolesJSON, &agent); err != nil {
+				return err
+			}
+			if node.Valid {
+				h.slurmNode = node.String
+			}
+			h.agent = agent != 0
+			if err := json.Unmarshal([]byte(rolesJSON), &h.roles); err != nil {
+				return err
+			}
+			if len(h.roles) == 0 {
+				h.roles = nil
+			}
+			slices.Sort(h.roles)
+			hosts = append(hosts, h)
+			return nil
+		})
 	if err != nil {
 		return nil, err
 	}
-	byName := map[string]*inventoryHost{}
-	var hosts []inventoryHost
-	for rows.Next() {
-		var h inventoryHost
-		var node sql.NullString
-		var rolesJSON string
-		var agent int
-		if err := rows.Scan(&h.name, &node, &rolesJSON, &agent); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if node.Valid {
-			h.slurmNode = node.String
-		}
-		h.agent = agent != 0
-		if err := json.Unmarshal([]byte(rolesJSON), &h.roles); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if len(h.roles) == 0 {
-			h.roles = nil
-		}
-		slices.Sort(h.roles)
-		hosts = append(hosts, h)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
 	if len(hosts) == 0 {
 		return nil, nil
 	}
@@ -1432,28 +910,25 @@ func (s *sqliteStore) inventory(ctx context.Context) (*inventory, error) {
 		byName[hosts[i].name] = &hosts[i]
 	}
 
-	arows, err := s.db.QueryContext(ctx, `SELECT addr, host FROM inventory_addrs`)
-	if err != nil {
-		return nil, err
-	}
-	defer arows.Close()
 	byAddr := map[netip.Addr]string{}
-	for arows.Next() {
-		var addrStr, host string
-		if err := arows.Scan(&addrStr, &host); err != nil {
-			return nil, err
-		}
-		a, err := netip.ParseAddr(addrStr)
-		if err != nil {
-			return nil, err
-		}
-		a = a.Unmap()
-		if h := byName[host]; h != nil {
-			h.addrs = append(h.addrs, a)
-			byAddr[a] = host
-		}
-	}
-	if err := arows.Err(); err != nil {
+	err = sqliteQueryRows(ctx, s.db, `SELECT addr, host FROM inventory_addrs`,
+		func(rows *sql.Rows) error {
+			var addrStr, host string
+			if err := rows.Scan(&addrStr, &host); err != nil {
+				return err
+			}
+			a, err := netip.ParseAddr(addrStr)
+			if err != nil {
+				return err
+			}
+			a = a.Unmap()
+			if h := byName[host]; h != nil {
+				h.addrs = append(h.addrs, a)
+				byAddr[a] = host
+			}
+			return nil
+		})
+	if err != nil {
 		return nil, err
 	}
 	for i := range hosts {
