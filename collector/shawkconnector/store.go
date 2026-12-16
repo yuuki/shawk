@@ -52,8 +52,9 @@ type store interface {
 	// inventory reads the inventory last written, nil if there is none.
 	inventory(ctx context.Context) (*inventory, error)
 	// refreshDependencies brings the history of dependencies between
-	// services up to date.
-	refreshDependencies(ctx context.Context) (int64, error)
+	// services up to date. Without rebuild it returns errRebuildNeeded
+	// if it would have to read every edge.
+	refreshDependencies(ctx context.Context, rebuild bool) error
 	// writeNodeStates records the states of nodes read from Slurm at a
 	// time.
 	writeNodeStates(ctx context.Context, at time.Time, nodes []nodeState) error
@@ -1047,19 +1048,61 @@ ON CONFLICT DO NOTHING`,
 	})
 }
 
-// refreshDependencies refreshes known_dependencies under the lock of
-// migrations, shared, as the writes: shawk.refresh_known_dependencies()
-// does not take it itself. It runs in READ COMMITTED, so that the refresh
-// reads the tables as a migration it waited for left them.
-func (s *pgStore) refreshDependencies(ctx context.Context) (int64, error) {
-	var n int64
-	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+// dependencyLock is the key of refresh_known_dependencies and
+// aggregate_known_dependencies (0001_schema.sql).
+const dependencyLock = 0x73686178
+
+var (
+	errRefreshBusy   = errors.New("another connector holds the lock of known_dependencies")
+	errRebuildNeeded = errors.New("known_dependencies needs a rebuild")
+)
+
+// withDependencyHistory takes the lock of migrations shared first, then
+// the lock of the refresh. Without the latter, the rules could change
+// between the check of the state and the refresh or prune, and the SQL
+// function returns 0 both when busy and when there are no dependencies.
+// READ COMMITTED lets each statement see what the last lock holder wrote.
+func (s *pgStore) withDependencyHistory(ctx context.Context, rebuild bool, f func(pgx.Tx) error) error {
+	run := func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, int64(migrationLock)); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT shawk.refresh_known_dependencies()`).Scan(&n)
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(dependencyLock)).Scan(&locked); err != nil {
+			return err
+		}
+		if !locked {
+			return errRefreshBusy
+		}
+		if !rebuild {
+			var ready bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM shawk.known_dependencies_state)`).Scan(&ready); err != nil {
+				return err
+			}
+			if !ready {
+				return errRebuildNeeded
+			}
+		}
+		return f(tx)
+	}
+	opts := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+	if !rebuild {
+		return pgx.BeginTxFunc(ctx, s.pool, opts, run)
+	}
+	// Leave the pool to the writes, even with pool_max_conns=1.
+	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	return pgx.BeginTxFunc(ctx, conn, opts, run)
+}
+
+func (s *pgStore) refreshDependencies(ctx context.Context, rebuild bool) error {
+	return s.withDependencyHistory(ctx, rebuild, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `SELECT shawk.refresh_known_dependencies()`)
+		return err
 	})
-	return n, err
 }
 
 func (s *pgStore) prune(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
@@ -1073,8 +1116,11 @@ FROM (SELECT now() - make_interval(secs => $1) AS c) t`,
 
 func (s *pgStore) pruneJobs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
 	var n int64
-	err := s.pool.QueryRow(ctx, `SELECT shawk.prune_jobs(now() - make_interval(secs => $1), $2)`,
-		retention.Seconds(), maxRows).Scan(&n)
+	// Another connector may have changed the rules since our refresh.
+	err := s.withDependencyHistory(ctx, false, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT shawk.prune_jobs(now() - make_interval(secs => $1), $2)`,
+			retention.Seconds(), maxRows).Scan(&n)
+	})
 	return n, err
 }
 

@@ -39,6 +39,11 @@
 
 ### Fixed
 
+* After a change of `port_agnostic_services` or `dynamic_ports`, rebuilding
+  `known_dependencies` could time out every minute, delaying heartbeats
+  and keeping the rows of Slurm jobs past `job_retention`. The connector
+  now rebuilds in the background on one extra PostgreSQL connection,
+  with an hour to finish, and retries interrupted rebuilds (#295).
 * `shawk-migrate -h` printed the value of `$SHAWK_POSTGRES_DSN` as the
   default of `-dsn`, with its password, as did the usage that follows an
   invalid flag. Its other errors could print the password too: usage

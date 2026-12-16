@@ -148,7 +148,7 @@ func TestPGUnixDependencies(t *testing.T) {
 		t.Errorf("unix endpoints read = %v", got)
 	}
 	// The history of dependencies keeps those over Unix sockets.
-	if _, err := st.refreshDependencies(ctx); err != nil {
+	if err := st.refreshDependencies(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := queryStrings(t, conn, `SELECT client_service, server_service, port FROM shawk.known_dependencies WHERE proto = 'unix'`); !slices.Equal(got,

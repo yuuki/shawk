@@ -233,7 +233,8 @@ func TestPGConfigWaitsForMigration(t *testing.T) {
 	}{
 		{"syncConfig", func() error { return st.syncConfig(ctx, nil, nil, nil) }},
 		{"syncInventory", func() error { return st.syncInventory(ctx, inv, time.Now()) }},
-		{"refreshDependencies", func() error { _, err := st.refreshDependencies(ctx); return err }},
+		{"refreshDependencies", func() error { return st.refreshDependencies(ctx, false) }},
+		{"rebuild", func() error { return st.refreshDependencies(ctx, true) }},
 	} {
 		var pgErr *pgconn.PgError
 		if err := w.write(); !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
@@ -709,7 +710,7 @@ func TestPGPruneJobs(t *testing.T) {
 	execAll(t, conn, `
 INSERT INTO shawk.listener_owners (host_id, process_id, proto, addr, port, netns, first_seen, last_seen)
 SELECT host_id, id, 'tcp', '0.0.0.0', 40003, 1, first_seen, now() FROM shawk.processes WHERE comm = 'torchrun'`)
-	if _, err := c.store.refreshDependencies(ctx); err != nil {
+	if err := c.store.refreshDependencies(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	const tables = `
@@ -790,6 +791,7 @@ func TestPGJobRetentionWithPortRule(t *testing.T) {
 	before, _ := pgConnectorOn(t, dsn, nil)
 	run(before, 40001, now.Add(-20*24*time.Hour))
 	before.tick(ctx)
+	waitRebuild(t, before)
 	const known = `SELECT client_service, server_service, port FROM shawk.known_dependencies`
 	if got := queryStrings(t, conn, known); !slices.Equal(got, []string{"python3 raylet 40001"}) {
 		t.Fatalf("known before the change = %q", got)
@@ -799,6 +801,8 @@ func TestPGJobRetentionWithPortRule(t *testing.T) {
 		cfg.JobRetention = 14 * 24 * time.Hour
 		cfg.PortAgnosticServices = []string{slurmJobService}
 	})
+	after.tick(ctx)
+	waitRebuild(t, after)
 	after.tick(ctx)
 	if got := queryStrings(t, conn, `SELECT count(*) FROM shawk.edges`); !slices.Equal(got, []string{"0"}) {
 		t.Errorf("edges after the change = %q; the run was not pruned", got)
@@ -810,6 +814,69 @@ func TestPGJobRetentionWithPortRule(t *testing.T) {
 	if got := queryStrings(t, conn, `SELECT client_service, server_service, port
 		FROM shawk_v1.dependency_changes_between(now() - interval '20 minutes', now()) WHERE change = 'appeared'`); len(got) != 0 {
 		t.Errorf("appeared at the next run: %q", got)
+	}
+}
+
+func waitRebuild(t *testing.T, c *shawkConnector) {
+	t.Helper()
+	if c.rebuildDone == nil {
+		t.Fatal("no rebuild started")
+	}
+	select {
+	case <-c.rebuildDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("rebuild did not finish")
+	}
+}
+
+// TestPGRebuildInterrupted holds up the last statement of the rebuild,
+// cancels it and lets the connector start over at the next tick.
+func TestPGRebuildInterrupted(t *testing.T) {
+	dsn, conn := testDB(t)
+	c, sink := pgConnectorOn(t, dsn+"?pool_max_conns=1", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	execAll(t, conn, `BEGIN`, `LOCK shawk.known_dependencies_state IN SHARE MODE`)
+	c.tick(ctx)
+	var pid int
+	for {
+		err := conn.QueryRow(ctx, `SELECT pid FROM pg_locks
+			WHERE relation = 'shawk.known_dependencies_state'::regclass AND NOT granted`).Scan(&pid)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The only pooled connection is still available for the next write.
+	consume(t, c, sink, loopAgent(time.Now()))
+	c.tick(ctx)
+	if got := queryStrings(t, conn, `SELECT count(*) FROM shawk.agent_sessions`); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("sessions during the rebuild = %v", got)
+	}
+	// A second connector cannot take a skipped refresh for a successful
+	// one, nor can one that refreshed earlier prune during this rebuild.
+	if err := c.store.refreshDependencies(ctx, false); !errors.Is(err, errRefreshBusy) {
+		t.Fatalf("concurrent refresh: %v", err)
+	}
+	if _, err := c.store.pruneJobs(ctx, time.Hour, 1); !errors.Is(err, errRefreshBusy) {
+		t.Fatalf("concurrent prune: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_cancel_backend($1)`, pid); err != nil {
+		t.Fatal(err)
+	}
+	waitRebuild(t, c)
+	execAll(t, conn, `ROLLBACK`)
+	if _, err := c.store.pruneJobs(ctx, time.Hour, 1); !errors.Is(err, errRebuildNeeded) {
+		t.Fatalf("prune after interruption: %v", err)
+	}
+	c.tick(ctx)
+	waitRebuild(t, c)
+	c.tick(ctx)
+	if !c.refreshed || len(queryStrings(t, conn, `SELECT 1 FROM shawk.known_dependencies WHERE client_service = 'app'`)) == 0 {
+		t.Fatal("the next rebuild did not pick up the edge written during the first")
 	}
 }
 

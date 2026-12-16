@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/connector/connectortest"
@@ -55,7 +56,8 @@ type loopStore struct {
 	stop    chan struct{}
 	stopped sync.Once
 	// onCall is called by every call, after it is recorded.
-	onCall func(name string)
+	onCall  func(name string)
+	rebuild func(context.Context) error
 
 	callsMu sync.Mutex
 	calls   []storeCall
@@ -171,9 +173,12 @@ func (s *loopStore) portRuleKeys(ctx context.Context) ([]string, error) {
 	return s.fakeStore.portRuleKeys(ctx)
 }
 
-func (s *loopStore) refreshDependencies(ctx context.Context) (int64, error) {
+func (s *loopStore) refreshDependencies(ctx context.Context, rebuild bool) error {
 	s.record(ctx, "refreshDependencies")
-	return s.fakeStore.refreshDependencies(ctx)
+	if rebuild && s.rebuild != nil {
+		return s.rebuild(ctx)
+	}
+	return s.fakeStore.refreshDependencies(ctx, rebuild)
 }
 
 // wait waits until the loop reads the names of peers, where it stays until
@@ -259,6 +264,79 @@ func loopAgent(at time.Time) tAgent {
 }
 
 const loopInterval = 20 * time.Millisecond
+
+// TestLoopRebuild keeps a rebuild running past the deadline of a normal
+// refresh. Every interval still writes a heartbeat, and only the next
+// tick after the rebuild may prune jobs.
+func TestLoopRebuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 15 * time.Second
+		st := newLoopStore()
+		st.ungate()
+		st.refreshErr = errRebuildNeeded
+		var attempts int
+		st.rebuild = func(ctx context.Context) error {
+			attempts++
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(refreshTimeout + time.Second):
+				st.refreshErr = nil
+				return nil
+			}
+		}
+		c, sink, clock := loopConnector(t, st, interval, func(cfg *Config) {
+			cfg.JobRetention = 24 * time.Hour
+		})
+		synctest.Wait()
+		for i := 1; i <= 6; i++ {
+			at := t0.Add(time.Duration(i) * interval)
+			clock.set(at)
+			consume(t, c, sink, loopAgent(at))
+			time.Sleep(interval)
+			synctest.Wait()
+			if len(st.writes) != i || len(st.writes[i-1].sessions) != 1 {
+				t.Fatalf("tick %d: got %d writes, want a heartbeat every tick", i, len(st.writes))
+			}
+			if attempts != 1 || (i < 6 && len(st.jobPrunes) != 0) {
+				t.Fatalf("tick %d: %d rebuilds, %d job prunes", i, attempts, len(st.jobPrunes))
+			}
+		}
+		if !c.refreshed || len(st.jobPrunes) != 1 {
+			t.Errorf("after the rebuild: refreshed %v, job prunes %v", c.refreshed, st.jobPrunes)
+		}
+	})
+}
+
+func TestLoopRebuildTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newLoopStore()
+		st.ungate()
+		st.refreshErr = errRebuildNeeded
+		var attempts int
+		var stopped error
+		st.rebuild = func(ctx context.Context) error {
+			attempts++
+			<-ctx.Done()
+			stopped = ctx.Err()
+			return stopped
+		}
+		c, _, _ := newLoopConnector(t, st, time.Minute, nil)
+		logs := observe(c)
+		startLoop(t, c, st)
+		time.Sleep(rebuildTimeout + 3*time.Minute)
+		synctest.Wait()
+		if attempts != 2 || !errors.Is(stopped, context.DeadlineExceeded) ||
+			logs.FilterMessageSnippet("rebuilding known_dependencies timed out").Len() != 1 {
+			t.Fatalf("rebuilds %d, stopped by %v, logs %v", attempts, stopped, logs.All())
+		}
+		c.cancel()
+		<-c.done
+		if !errors.Is(stopped, context.Canceled) {
+			t.Errorf("shutdown did not cancel and wait for the rebuild: %v", stopped)
+		}
+	})
+}
 
 // TestLoopInterval: every write interval, the loop writes the pending
 // changes, then reads the names of peers, then refreshes the history of
