@@ -39,6 +39,11 @@
 
 ### Fixed
 
+* After a change of `port_agnostic_services` or `dynamic_ports`, a rebuild
+  of `known_dependencies` that took over a minute started over at every
+  write interval (#295). It now runs in the background on a separate
+  PostgreSQL connection with an hour to finish. Writes and heartbeats
+  continue while `job_retention` waits for the rebuild to commit.
 * `shawk-migrate -h` printed the value of `$SHAWK_POSTGRES_DSN` as the
   default of `-dsn`, with its password, as did the usage that follows an
   invalid flag. Its other errors could print the password too: usage

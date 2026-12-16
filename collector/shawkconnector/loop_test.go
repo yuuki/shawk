@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/connector/connectortest"
@@ -171,9 +173,9 @@ func (s *loopStore) portRuleKeys(ctx context.Context) ([]string, error) {
 	return s.fakeStore.portRuleKeys(ctx)
 }
 
-func (s *loopStore) refreshDependencies(ctx context.Context) (int64, error) {
+func (s *loopStore) refreshDependencies(ctx context.Context, rebuild bool) error {
 	s.record(ctx, "refreshDependencies")
-	return s.fakeStore.refreshDependencies(ctx)
+	return s.fakeStore.refreshDependencies(ctx, rebuild)
 }
 
 // wait waits until the loop reads the names of peers, where it stays until
@@ -259,6 +261,94 @@ func loopAgent(at time.Time) tAgent {
 }
 
 const loopInterval = 20 * time.Millisecond
+
+// A rebuild outlives the minute of an incremental refresh. Every tick
+// still writes its heartbeat, and only the tick after the commit prunes jobs.
+func TestLoopRebuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		st := newLoopStore()
+		st.ungate()
+		st.refreshErr = errRebuildNeeded
+		var rebuilds int
+		st.onRebuild = func(ctx context.Context) error {
+			rebuilds++
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(95 * time.Second):
+				st.refreshErr = nil
+				return nil
+			}
+		}
+		c, sink, clock := loopConnector(t, st, interval, func(cfg *Config) {
+			cfg.JobRetention = 24 * time.Hour
+		})
+		synctest.Wait()
+		for i := 1; i <= 5; i++ {
+			at := t0.Add(time.Duration(i) * interval)
+			clock.set(at)
+			consume(t, c, sink, loopAgent(at))
+			time.Sleep(interval)
+			synctest.Wait()
+			if len(st.writes) != i || len(st.writes[i-1].sessions) == 0 {
+				t.Fatalf("tick %d: missing heartbeat (%d writes)", i, len(st.writes))
+			}
+			if rebuilds != 1 || (i < 5 && (len(st.prunes) != 0 || len(st.jobPrunes) != 0)) {
+				t.Fatalf("tick %d: %d rebuilds, %d prunes, %d job prunes", i, rebuilds, len(st.prunes), len(st.jobPrunes))
+			}
+		}
+		if len(st.prunes) != 1 || len(st.jobPrunes) != 1 || st.refresh != 2 {
+			t.Errorf("after the rebuild: %d prunes, %d job prunes, %d refreshes", len(st.prunes), len(st.jobPrunes), st.refresh)
+		}
+	})
+}
+
+func TestRebuildTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &fakeStore{onRebuild: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		c := &shawkConnector{store: st}
+		logs := observe(c)
+		start := time.Now()
+		c.rebuildDependencies(t.Context(), make(chan struct{}))
+		if elapsed := time.Since(start); elapsed != rebuildTimeout {
+			t.Fatalf("rebuild timed out after %v", elapsed)
+		}
+		got := logs.All()
+		if len(got) != 1 || !strings.Contains(got[0].Message, "rebuilding known_dependencies timed out") ||
+			!strings.Contains(got[0].Message, "SELECT shawk.refresh_known_dependencies()") {
+			t.Errorf("rebuild timeout and recovery instructions missing from %v", got)
+		}
+	})
+}
+
+func TestLoopShutdownDuringRebuild(t *testing.T) {
+	st := newLoopStore()
+	st.refreshErr = errRebuildNeeded
+	started, stopped := make(chan struct{}), make(chan struct{})
+	st.onRebuild = func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return ctx.Err()
+	}
+	c, _, _ := loopConnector(t, st, loopInterval, nil)
+	st.ungate()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("rebuild did not start")
+	}
+	c.Shutdown(context.Background())
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("shutdown returned before the rebuild stopped")
+	}
+}
 
 // TestLoopInterval: every write interval, the loop writes the pending
 // changes, then reads the names of peers, then refreshes the history of

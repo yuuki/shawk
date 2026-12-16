@@ -679,6 +679,32 @@ func TestPruneTimeBound(t *testing.T) {
 	wantPrunes(t, "a slow prune", st, 1, 1)
 }
 
+// A database timeout can cancel every rebuild before the connector's own
+// deadline. Ordinary retention must still run between attempts.
+func TestPruneBetweenFailedRebuilds(t *testing.T) {
+	c, st, now := jobPruneConnector(t)
+	logs := observe(c)
+	st.refreshErr = errRebuildNeeded
+	st.onRebuild = func(context.Context) error {
+		return &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+	}
+	for i := range 3 {
+		c.tick(t.Context())
+		waitForRebuild(t, c)
+		if i == 0 {
+			wantPrunes(t, "first attempt", st, 0, 0)
+		} else {
+			wantPrunes(t, "retry", st, 1, 0)
+		}
+		got := logs.TakeAll()
+		if len(got) != 1 || !strings.Contains(got[0].Message, "statement_timeout") ||
+			!strings.Contains(got[0].Message, "SELECT shawk.refresh_known_dependencies()") {
+			t.Fatalf("missing recovery instructions after server cancellation: %v", got)
+		}
+		*now = now.Add(time.Minute)
+	}
+}
+
 // TestPruneJobsWaitsForRefresh: the rows of Slurm jobs are not pruned until
 // the history of dependencies was refreshed under the rules of ports of
 // the connector; the prune by retention does not wait.
