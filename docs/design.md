@@ -1066,11 +1066,25 @@ jobs are not pruned until the connector refreshed it once under its rules
 of ports (§5.3): a change of the rules rebuilds it from the edges kept
 (§6.1). Set the rules before or together with `job_retention`:
 `slurm-job` or a range added later cannot aggregate the dependencies of
-jobs whose edges are gone, and they are new under it once. A refresh has a
-minute, the rebuild too. If the database is too large for that, the
-connector logs at every interval that updating the history of dependencies
-failed, and keeps the rows of jobs: stop the connectors, run
-`SELECT shawk.refresh_known_dependencies()` by hand, and start them again.
+jobs whose edges are gone, and they are new under it once.
+
+An incremental refresh has a minute. When `known_dependencies_state` is
+empty, the connector starts a rebuild in the background with an hour to
+finish. It uses one extra PostgreSQL connection outside the pool, so even
+a pool of one can keep writing heartbeats every `write_interval`. The
+rebuild reads all the edges in one transaction to match both sides of
+each connection as before. The connector waits until a later tick to
+prune. It checks the state again then, so an interrupted rebuild starts
+over and a refresh already due picks up writes made during the rebuild.
+
+The connector checks the state under the advisory lock of
+`shawk.refresh_known_dependencies()` before an incremental refresh and
+before each batch of `shawk.prune_jobs()`. The lock keeps the rules from
+changing between the check and the operation. If another connector holds
+it, the connector tries again at the next tick. The function returns 0
+both when another connector is rebuilding and when there is nothing to
+update. If rebuilds keep timing out, check PostgreSQL for lock waits,
+load and a shorter `statement_timeout` on the connector's role.
 
 ### 5.2 Names of peers
 

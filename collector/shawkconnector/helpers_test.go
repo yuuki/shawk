@@ -527,11 +527,11 @@ func (s *fakeStore) syncMaintenance(_ context.Context, windows []maintenanceWind
 	return nil
 }
 
-func (s *fakeStore) refreshDependencies(context.Context) (int64, error) {
+func (s *fakeStore) refreshDependencies(context.Context, bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh++
-	return 0, s.refreshErr
+	return s.refreshErr
 }
 
 func (s *fakeStore) migrate(context.Context) ([]string, error) {

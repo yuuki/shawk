@@ -383,6 +383,11 @@ of the agents. A server on every address (`0.0.0.0`) stays listed until the
 `hosts` of `dynamic_ports` hold every address of its host but loopback and
 link-local, since clients may reach it at any of them.
 
+When the rules change, the connector rebuilds `known_dependencies` in
+the background. Allow one extra PostgreSQL connection per connector
+outside its pool. Writes continue while `job_retention` waits for the
+rebuild (`docs/design.md` §5.1).
+
 ### Metrics per peer host
 
 `peer_hosts: true` adds the metrics `shawk_host_*`, with the host of each
